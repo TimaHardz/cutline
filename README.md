@@ -26,8 +26,9 @@ Needs Rust (stable), FFmpeg 6–9.1 development files and libclang.
 
 ## Releasing
 
-Bump `version` in `Cargo.toml`, commit, then push a matching tag (`git tag v0.2.0 && git push --tags`).
-GitHub Actions builds the exe and publishes the release; installed copies update from it.
+Bump `version` in `Cargo.toml` and push to `main`. Then publish a GitHub Release with a
+matching tag (for example `v0.2.0`, target `main`). GitHub Actions builds the exe and attaches
+the zip to the release; installed copies update from it.
 
 ## License
 
