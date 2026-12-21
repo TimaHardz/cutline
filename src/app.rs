@@ -6,6 +6,7 @@ use std::time::Instant;
 use egui::{Color32, Key, Modifiers, RichText, TextureHandle, TextureOptions};
 
 use crate::export::{self, Encoder, ExportJob, Progress, Settings, SizeMode};
+use crate::layout;
 use crate::model::{Clip, History, Track};
 use crate::player::Player;
 use crate::probe::{self, MediaInfo};
@@ -13,7 +14,7 @@ use crate::theme;
 use crate::timeline::TimelineView;
 use crate::updater::{self, CheckResult};
 
-enum UpdateState {
+pub(crate) enum UpdateState {
     Disabled,
     Checking(Receiver<CheckResult>),
     UpToDate,
@@ -26,25 +27,25 @@ enum UpdateState {
     Failed(String),
 }
 
-struct ImportResult {
+pub(crate) struct ImportResult {
     path: PathBuf,
     result: Result<MediaInfo, String>,
 }
 
 /// Output canvas: taken from the first clip added to the timeline.
 #[derive(Clone, Copy)]
-struct Canvas {
-    width: u32,
-    height: u32,
-    fps: f64,
+pub(crate) struct Canvas {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fps: f64,
 }
 
 const RESOLUTIONS: [u32; 6] = [360, 480, 720, 1080, 1440, 2160];
 const FRAME_RATES: [f64; 9] = [0.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0];
 const AUDIO_KBPS: [u32; 6] = [64, 96, 128, 192, 256, 320];
 
-struct ExportDialog {
-    open: bool,
+pub(crate) struct ExportDialog {
+    pub(crate) open: bool,
     height: u32,
     /// 0.0 = same as source.
     fps: f64,
@@ -60,7 +61,7 @@ struct ExportDialog {
     last: Option<String>,
 }
 
-struct RunningExport {
+pub(crate) struct RunningExport {
     job: ExportJob,
     rx: Receiver<Progress>,
     started: Instant,
@@ -70,23 +71,26 @@ struct RunningExport {
 }
 
 pub struct CutlineApp {
-    update: UpdateState,
-    media: Vec<Arc<MediaInfo>>,
-    errors: Vec<String>,
-    import_tx: Sender<ImportResult>,
-    import_rx: Receiver<ImportResult>,
-    pending_imports: usize,
+    pub(crate) update: UpdateState,
+    pub(crate) thumbs: crate::thumbs::Thumbnails,
+    pub(crate) search: String,
+    pub(crate) logo: Option<TextureHandle>,
+    pub(crate) media: Vec<Arc<MediaInfo>>,
+    pub(crate) errors: Vec<String>,
+    pub(crate) import_tx: Sender<ImportResult>,
+    pub(crate) import_rx: Receiver<ImportResult>,
+    pub(crate) pending_imports: usize,
     /// Files passed on the command line go straight onto the timeline.
-    auto_add: Vec<PathBuf>,
-    ffmpeg_version: String,
+    pub(crate) auto_add: Vec<PathBuf>,
+    pub(crate) ffmpeg_version: String,
 
-    track: Track,
-    history: History,
-    canvas: Option<Canvas>,
-    timeline: TimelineView,
-    player: Player,
-    texture: Option<TextureHandle>,
-    export: ExportDialog,
+    pub(crate) track: Track,
+    pub(crate) history: History,
+    pub(crate) canvas: Option<Canvas>,
+    pub(crate) timeline: TimelineView,
+    pub(crate) player: Player,
+    pub(crate) texture: Option<TextureHandle>,
+    pub(crate) export: ExportDialog,
 }
 
 impl CutlineApp {
@@ -115,6 +119,9 @@ impl CutlineApp {
             canvas: None,
             timeline: TimelineView::default(),
             player: Player::new(cc.egui_ctx.clone()),
+            thumbs: crate::thumbs::Thumbnails::new(cc.egui_ctx.clone()),
+            search: String::new(),
+            logo: None,
             texture: None,
             export: ExportDialog {
                 open: false,
@@ -138,7 +145,7 @@ impl CutlineApp {
     }
 
     /// Probes files on background threads so the UI never blocks.
-    fn import(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
+    pub(crate) fn import(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
         for path in paths {
             if path.is_dir() {
                 let mut children: Vec<PathBuf> = std::fs::read_dir(&path)
@@ -215,11 +222,11 @@ impl CutlineApp {
         }
     }
 
-    fn fps(&self) -> f64 {
+    pub(crate) fn fps(&self) -> f64 {
         self.canvas.map_or(30.0, |c| c.fps)
     }
 
-    fn add_to_timeline(&mut self, media: Arc<MediaInfo>) {
+    pub(crate) fn add_to_timeline(&mut self, media: Arc<MediaInfo>) {
         if self.canvas.is_none() {
             if let Some(v) = &media.video {
                 let (w, h) = (v.width.max(2), v.height.max(2));
@@ -242,14 +249,14 @@ impl CutlineApp {
         self.timeline.selected = Some(self.track.clips.len() - 1);
     }
 
-    fn split(&mut self) {
+    pub(crate) fn split(&mut self) {
         let before = self.track.clone();
         if self.track.split(self.player.time(), 1.0 / self.fps()) {
             self.history.record(&before);
         }
     }
 
-    fn delete_selected(&mut self) {
+    pub(crate) fn delete_selected(&mut self) {
         let index = self
             .timeline
             .selected
@@ -372,75 +379,7 @@ impl CutlineApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 
-    fn media_bin(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.strong("Media");
-            if self.pending_imports > 0 {
-                ui.spinner();
-            }
-        });
-        if !self.errors.is_empty() {
-            for e in &self.errors {
-                ui.colored_label(Color32::LIGHT_RED, e);
-            }
-            if ui.small_button("Clear errors").clicked() {
-                self.errors.clear();
-            }
-        }
-        if self.media.is_empty() {
-            ui.weak("Drop files here or use Import.");
-            return;
-        }
-        ui.weak("Double-click to add to the timeline");
-        let mut add = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                for m in &self.media {
-                    let details = match &m.video {
-                        Some(v) if m.is_image() => format!("Image · {}×{}", v.width, v.height),
-                        Some(v) => format!(
-                            "{} · {}×{} · {:.0} fps{}",
-                            probe::format_duration(m.duration_s),
-                            v.width,
-                            v.height,
-                            v.fps,
-                            if v.variable_frame_rate { " VFR" } else { "" }
-                        ),
-                        None => format!("{} · audio", probe::format_duration(m.duration_s)),
-                    };
-                    let resp = ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("{}\n{}", m.file_name(), details)).size(12.0),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Truncate)
-                            .min_size(egui::vec2(ui.available_width(), 0.0)),
-                        )
-                        .on_hover_text(format!(
-                            "{}\n{}{}",
-                            m.path.display(),
-                            m.format_label(),
-                            m.bitrate_kbps
-                                .map_or(String::new(), |b| format!(" · {b} kbps")),
-                        ));
-                    if resp.double_clicked() {
-                        add = Some(m.clone());
-                    }
-                    resp.context_menu(|ui| {
-                        if ui.button("Add to timeline").clicked() {
-                            add = Some(m.clone());
-                            ui.close();
-                        }
-                    });
-                }
-            });
-        if let Some(m) = add {
-            self.add_to_timeline(m);
-        }
-    }
-
-    fn preview(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn upload_preview_frame(&mut self, ctx: &egui::Context) {
         if let Some(frame) = self.player.frame.lock().unwrap().take() {
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [frame.image.width, frame.image.height],
@@ -449,104 +388,12 @@ impl CutlineApp {
             match &mut self.texture {
                 Some(t) => t.set(image, TextureOptions::LINEAR),
                 None => {
-                    self.texture = Some(ui.ctx().load_texture(
-                        "preview",
-                        image,
-                        TextureOptions::LINEAR,
-                    ))
+                    self.texture = Some(ctx.load_texture("preview", image, TextureOptions::LINEAR))
                 }
             }
         }
         if self.track.clips.is_empty() {
             self.texture = None;
-        }
-
-        let controls_h = 36.0;
-        let avail = ui.available_size() - egui::vec2(0.0, controls_h);
-        let (cw, ch) = self
-            .canvas
-            .map_or((16.0, 9.0), |c| (c.width as f32, c.height as f32));
-        let scale = (avail.x / cw).min(avail.y / ch).max(0.01);
-        let canvas_size = egui::vec2(cw * scale, ch * scale);
-        ui.vertical_centered(|ui| {
-            let (rect, _) = ui.allocate_exact_size(canvas_size, egui::Sense::hover());
-            ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
-            if let Some(tex) = &self.texture {
-                let ts = tex.resolution_vec2();
-                let s = (rect.width() / ts.x).min(rect.height() / ts.y);
-                let img_rect = egui::Rect::from_center_size(rect.center(), ts * s);
-                ui.painter().image(
-                    tex.id(),
-                    img_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-        });
-        ui.horizontal(|ui| {
-            let playing = self.player.clock.playing();
-            if ui
-                .button(if playing { "⏸ Pause" } else { "▶ Play" })
-                .on_hover_text("Space")
-                .clicked()
-            {
-                self.player.toggle();
-            }
-            ui.monospace(format!(
-                "{} / {}",
-                timecode(self.player.time(), self.fps()),
-                timecode(self.track.duration(), self.fps())
-            ));
-        });
-    }
-
-    fn timeline_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if ui.button("✂ Split").on_hover_text("S").clicked() {
-                self.split();
-            }
-            if theme::hold_button(ui, "🗑 Delete", theme::danger()).changed() {
-                self.delete_selected();
-            }
-            ui.separator();
-            if ui.button("↶ Undo").on_hover_text("Ctrl+Z").clicked() {
-                self.history.undo(&mut self.track);
-            }
-            if ui.button("↷ Redo").on_hover_text("Ctrl+Y").clicked() {
-                self.history.redo(&mut self.track);
-            }
-            ui.separator();
-            if ui
-                .button("Fit")
-                .on_hover_text("Zoom to fit. Ctrl+wheel zooms, wheel scrolls.")
-                .clicked()
-            {
-                let width = ui.ctx().content_rect().width();
-                self.timeline.fit(self.track.duration(), width);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let enabled = !self.track.clips.is_empty();
-                if ui
-                    .add_enabled(
-                        enabled,
-                        egui::Button::new(RichText::new("Export…").strong()),
-                    )
-                    .on_hover_text("Ctrl+E")
-                    .clicked()
-                {
-                    self.export.open = true;
-                }
-            });
-        });
-        let fps = self.fps();
-        let playing = self.player.clock.playing();
-        let t = self.player.time();
-        let out = self
-            .timeline
-            .show(ui, &mut self.track, &mut self.history, t, playing, fps);
-        if let Some(seek) = out.seek {
-            self.player.set_track(&self.track);
-            self.player.seek(seek);
         }
     }
 
@@ -841,87 +688,40 @@ impl eframe::App for CutlineApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
         self.poll_background();
-
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .collect()
-        });
-        if !dropped.is_empty() {
-            self.import(dropped, ctx);
-        }
+        self.thumbs.poll(ctx);
+        self.handle_drops(ctx);
         self.handle_keys(ctx);
 
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("Cutline");
-                ui.weak(format!("v{}", updater::CURRENT_VERSION));
-                ui.separator();
-                let mut choice = None;
-                theme::menu_button(ui, "Import ▾", |ui| {
-                    if ui.button("Files…").clicked() {
-                        choice = Some(false);
-                    }
-                    if ui.button("Whole folder…").clicked() {
-                        choice = Some(true);
-                    }
-                    choice.is_some()
-                });
-                match choice {
-                    Some(false) => {
-                        if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            self.import(files, ctx);
-                        }
-                    }
-                    Some(true) => {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            self.import(vec![dir], ctx);
-                        }
-                    }
-                    None => {}
-                }
-            });
-        });
-
-        egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.weak(&self.ffmpeg_version);
-                match &self.update {
-                    UpdateState::UpToDate => {
-                        ui.separator();
-                        ui.weak("Up to date");
-                    }
-                    UpdateState::Failed(e) if !e.is_empty() => {
-                        ui.separator();
-                        ui.weak(format!("Update: {e}"));
-                    }
-                    _ => {}
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("Space play · S split · Del delete · ←/→ frame · Ctrl+Z undo · Ctrl+E export");
-                });
-            });
-        });
+        let g = layout::GAP;
+        egui::Panel::top("top")
+            .exact_size(52.0)
+            .frame(layout::gap_frame(14.0, 14.0, 8.0, 4.0))
+            .show(ui, |ui| self.top_bar(ui));
 
         egui::Panel::bottom("timeline")
-            .resizable(false)
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                self.timeline_panel(ui);
-            });
+            .exact_size(196.0)
+            .frame(layout::gap_frame(g, g, 0.0, g))
+            .show(ui, |ui| layout::card(ui, |ui| self.timeline_panel(ui)));
 
         egui::Panel::left("bin")
-            .default_size(260.0)
+            .default_size(320.0)
+            .size_range(220.0..=600.0)
             .resizable(true)
-            .show(ui, |ui| {
-                self.media_bin(ui);
-            });
+            .show_separator_line(false)
+            .frame(layout::gap_frame(g, 0.0, g, g))
+            .show(ui, |ui| layout::card(ui, |ui| self.media_bin(ui)));
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.preview(ui);
-        });
+        egui::Panel::right("inspector")
+            .default_size(260.0)
+            .size_range(200.0..=420.0)
+            .resizable(true)
+            .show_separator_line(false)
+            .frame(layout::gap_frame(0.0, g, g, g))
+            .show(ui, |ui| layout::card(ui, |ui| self.inspector(ui)));
+
+        egui::CentralPanel::default()
+            .frame(layout::gap_frame(g, g, g, g))
+            .show(ui, |ui| layout::card(ui, |ui| self.preview(ui)));
 
         self.player.set_track(&self.track);
         if self
@@ -937,19 +737,6 @@ impl eframe::App for CutlineApp {
             ctx.request_repaint();
         }
     }
-}
-
-fn timecode(t: f64, fps: f64) -> String {
-    let t = t.max(0.0);
-    let frames = ((t % 1.0) * fps).floor() as u64;
-    let s = t as u64;
-    format!(
-        "{:02}:{:02}:{:02}.{:02}",
-        s / 3600,
-        (s / 60) % 60,
-        s % 60,
-        frames
-    )
 }
 
 fn res_label(h: u32, canvas: Canvas) -> String {

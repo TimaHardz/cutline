@@ -174,6 +174,16 @@ impl VideoReader {
         }
     }
 
+    /// A quick frame near `src_t` (the first one after the nearest keyframe),
+    /// good enough for thumbnails and much cheaper than an exact seek.
+    pub fn snapshot(&mut self, src_t: f64) -> Option<RgbaFrame> {
+        if !self.still || self.last.is_none() {
+            self.seek(src_t);
+            self.decode_next()?;
+        }
+        self.rgba()
+    }
+
     pub fn current_time(&self) -> Option<f64> {
         self.last.as_ref().map(|(t, _)| *t)
     }

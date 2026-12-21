@@ -4,12 +4,17 @@
 mod app;
 mod decode;
 mod export;
+mod layout;
 mod model;
 mod player;
 mod probe;
 mod theme;
+mod thumbs;
 mod timeline;
 mod updater;
+
+/// The app logo, also used for the window and taskbar icon.
+pub const LOGO_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn main() -> eframe::Result<()> {
     updater::cleanup_old_files();
@@ -25,7 +30,8 @@ fn main() -> eframe::Result<()> {
             .with_title("Cutline")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([800.0, 500.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(eframe::icon_data::from_png_bytes(LOGO_PNG).unwrap_or_default()),
         ..Default::default()
     };
     eframe::run_native(

@@ -4,9 +4,10 @@ use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, Strok
 
 use crate::model::{History, Track};
 use crate::theme;
+use crate::thumbs::Thumbnails;
 
-const RULER_H: f32 = 22.0;
-const TRACK_H: f32 = 64.0;
+const RULER_H: f32 = 24.0;
+const TRACK_H: f32 = 76.0;
 const EDGE_GRAB_PX: f32 = 7.0;
 
 #[derive(Clone, Copy)]
@@ -68,12 +69,13 @@ impl TimelineView {
         playhead: f64,
         playing: bool,
         fps: f64,
+        thumbs: &Thumbnails,
     ) -> Output {
         let mut out = Output {
             seek: None,
             changed: false,
         };
-        let size = Vec2::new(ui.available_width(), RULER_H + TRACK_H + 12.0);
+        let size = Vec2::new(ui.available_width(), RULER_H + TRACK_H + 16.0);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let duration = track.duration();
@@ -102,14 +104,14 @@ impl TimelineView {
         let x_of = |t: f64| rect.left() + ((t - self.offset) as f32) * self.zoom;
         let t_of = |x: f32| (self.offset + ((x - rect.left()) / self.zoom) as f64).max(0.0);
 
-        painter.rect_filled(rect, 0.0, theme::bg(5));
+        painter.rect_filled(rect, 8.0, theme::bg(5));
         self.paint_ruler(&painter, rect, x_of, duration.max(visible));
 
         let track_rect = Rect::from_min_size(
             Pos2::new(rect.left(), rect.top() + RULER_H + 6.0),
             Vec2::new(rect.width(), TRACK_H),
         );
-        painter.rect_filled(track_rect, 0.0, theme::bg(4));
+        painter.rect_filled(track_rect, 6.0, theme::bg(4).gamma_multiply(0.6));
 
         // Clips.
         let mut start = 0.0;
@@ -120,38 +122,7 @@ impl TimelineView {
             let r = Rect::from_x_y_ranges(x_of(start)..=x_of(end), track_rect.y_range())
                 .shrink2(Vec2::new(0.5, 2.0));
             if r.right() >= rect.left() && r.left() <= rect.right() {
-                let color = if clip.media.video.is_some() {
-                    theme::main_dark()
-                } else {
-                    theme::accent().gamma_multiply(0.6)
-                };
-                painter.rect_filled(r, 4.0, color);
-                if self.selected == Some(i) {
-                    painter.rect_stroke(
-                        r,
-                        4.0,
-                        Stroke::new(2.0, theme::main_light()),
-                        StrokeKind::Inside,
-                    );
-                }
-                let label = clip.media.file_name();
-                let text_rect = r.shrink(6.0);
-                if text_rect.width() > 20.0 {
-                    painter.with_clip_rect(text_rect).text(
-                        text_rect.left_top(),
-                        Align2::LEFT_TOP,
-                        label,
-                        FontId::proportional(12.0),
-                        Color32::WHITE,
-                    );
-                    painter.with_clip_rect(text_rect).text(
-                        text_rect.left_bottom(),
-                        Align2::LEFT_BOTTOM,
-                        crate::probe::format_duration(clip.duration()),
-                        FontId::proportional(11.0),
-                        Color32::from_white_alpha(170),
-                    );
-                }
+                self.paint_clip(&painter, r, clip, i, thumbs);
             }
             if let Some(p) = pointer {
                 if track_rect.y_range().contains(p.y) {
@@ -233,22 +204,17 @@ impl TimelineView {
             }
         }
 
-        // Playhead.
+        // Playhead: a line with a rounded handle on the ruler.
         let x = x_of(playhead);
         if rect.x_range().contains(x) {
+            let color = theme::accent();
             painter.line_segment(
-                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                Stroke::new(2.0, theme::accent()),
+                [Pos2::new(x, rect.top() + 4.0), Pos2::new(x, rect.bottom())],
+                Stroke::new(2.0, color),
             );
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(x - 6.0, rect.top()),
-                    Pos2::new(x + 6.0, rect.top()),
-                    Pos2::new(x, rect.top() + 8.0),
-                ],
-                theme::accent(),
-                Stroke::NONE,
-            ));
+            let handle =
+                Rect::from_center_size(Pos2::new(x, rect.top() + 10.0), Vec2::new(12.0, 16.0));
+            painter.rect_filled(handle, 4.0, color);
         }
         if track.clips.is_empty() {
             painter.text(
@@ -260,6 +226,80 @@ impl TimelineView {
             );
         }
         out
+    }
+
+    fn paint_clip(
+        &self,
+        painter: &egui::Painter,
+        r: Rect,
+        clip: &crate::model::Clip,
+        i: usize,
+        thumbs: &Thumbnails,
+    ) {
+        let radius = 6.0;
+        let base = if clip.media.video.is_some() {
+            theme::main_dark()
+        } else {
+            theme::accent().gamma_multiply(0.55)
+        };
+        painter.rect_filled(r, radius, base);
+        // Filmstrip: tile frames across the clip, each showing its source time.
+        if let Some(strip) = thumbs.get(clip.path()) {
+            let clipped = painter.with_clip_rect(r.shrink(1.0).intersect(painter.clip_rect()));
+            let tile_w = r.height() * 16.0 / 9.0;
+            let mut x = r.left();
+            while x < r.right() && x < painter.clip_rect().right() {
+                if x + tile_w >= painter.clip_rect().left() {
+                    let t = clip.src_in + ((x - r.left()) / self.zoom) as f64;
+                    if let Some(tex) = strip.at(t.min(clip.src_out)) {
+                        let tile = Rect::from_min_size(
+                            Pos2::new(x, r.top()),
+                            Vec2::new(tile_w, r.height()),
+                        );
+                        clipped.image(
+                            tex.id(),
+                            tile,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+                x += tile_w;
+            }
+        }
+        // Name bar.
+        let bar = Rect::from_min_max(r.left_top(), Pos2::new(r.right(), r.top() + 18.0));
+        painter.with_clip_rect(r).rect_filled(
+            bar,
+            egui::CornerRadius {
+                nw: radius as u8,
+                ne: radius as u8,
+                sw: 0,
+                se: 0,
+            },
+            Color32::from_black_alpha(150),
+        );
+        let text_rect = bar.shrink2(Vec2::new(6.0, 0.0));
+        if text_rect.width() > 16.0 {
+            let label = format!(
+                "{}  ·  {}",
+                clip.media.file_name(),
+                crate::probe::format_duration(clip.duration())
+            );
+            painter.with_clip_rect(text_rect).text(
+                text_rect.left_center(),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+        }
+        let (w, c) = if self.selected == Some(i) {
+            (2.0, theme::main_light())
+        } else {
+            (1.0, Color32::from_black_alpha(120))
+        };
+        painter.rect_stroke(r, radius, Stroke::new(w, c), StrokeKind::Inside);
     }
 
     fn paint_ruler(

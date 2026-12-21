@@ -1,8 +1,7 @@
 //! Colours and custom animated widgets.
 //!
 //! Palette: main colour #24B3A7. Darker and lighter shades divide and multiply
-//! its HSL lightness by the golden ratio; the accent rotates its hue by the
-//! golden angle (137.5°). Backgrounds keep the main hue with saturation and
+//! its HSL lightness by the golden ratio; the accent is the logo's gold. Backgrounds keep the main hue with saturation and
 //! lightness stepped down by powers of the golden ratio.
 
 use egui::{
@@ -11,7 +10,6 @@ use egui::{
 };
 
 pub const PHI: f32 = 1.618_034;
-const GOLDEN_ANGLE: f32 = 137.507_77;
 
 /// #24B3A7 in HSL.
 const MAIN_H: f32 = 174.97;
@@ -52,8 +50,9 @@ pub fn main_dark() -> Color32 {
 pub fn main_light() -> Color32 {
     hsl(MAIN_H, MAIN_S, MAIN_L * PHI)
 }
+/// Gold from the logo, used for the playhead and highlights.
 pub fn accent() -> Color32 {
-    hsl(MAIN_H + GOLDEN_ANGLE, MAIN_S, MAIN_L * 1.15)
+    Color32::from_rgb(0xF0, 0xAE, 0x36)
 }
 /// Background shade `n` steps down the golden ladder (higher = darker).
 pub fn bg(n: i32) -> Color32 {

@@ -11,6 +11,8 @@ The app checks for new versions on startup and updates itself with one click.
 
 ## Status
 
+v0.3: new layout with thumbnails, filmstrip timeline, inspector and app icon.
+
 v0.2: timeline with split, trim and delete; real-time preview with audio; undo/redo;
 MP4 export (x264 or AMD GPU) with a live file size estimate and target-size mode.
 
