@@ -63,11 +63,17 @@ jobs:
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item target\release\cutline.exe "$out\Cutline.exe"
           Copy-Item "$env:FFMPEG_DIR\bin\*.dll" $out
-          Copy-Item "$env:FFMPEG_DIR\bin\ffmpeg.exe", "$env:FFMPEG_DIR\bin\ffprobe.exe" $out
+          # ffmpeg.exe runs exports; ffprobe/ffplay are not used, so they are not shipped.
+          Copy-Item "$env:FFMPEG_DIR\bin\ffmpeg.exe" $out
           Copy-Item LICENSE, README.md $out
+          # manifest.json lets installed copies download only the files that changed.
+          $files = Get-ChildItem $out -File | Sort-Object Name | ForEach-Object {
+            [ordered]@{ name = $_.Name; size = $_.Length; sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() }
+          }
+          [ordered]@{ version = $version; files = @($files) } | ConvertTo-Json -Depth 4 | Set-Content "$out\manifest.json" -Encoding utf8NoBOM
+          Get-Content "$out\manifest.json"
           Compress-Archive -Path $out -DestinationPath "dist\$name.zip"
           "version=$version" | Out-File $env:GITHUB_OUTPUT -Append
-          "zip=dist\$name.zip" | Out-File $env:GITHUB_OUTPUT -Append
           "name=$name" | Out-File $env:GITHUB_OUTPUT -Append
 
       - uses: actions/upload-artifact@v4
@@ -87,5 +93,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ steps.package.outputs.zip }}
-          generate_release_notes: true
+          # The zip is for first installs; the loose files feed the auto-updater.
+          files: |
+            dist/*.zip
+            dist/Cutline/*

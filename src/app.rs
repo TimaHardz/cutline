@@ -11,14 +11,18 @@ use crate::player::Player;
 use crate::probe::{self, MediaInfo};
 use crate::theme;
 use crate::timeline::TimelineView;
-use crate::updater::{self, CheckResult, Release};
+use crate::updater::{self, CheckResult};
 
 enum UpdateState {
     Disabled,
     Checking(Receiver<CheckResult>),
     UpToDate,
-    Available(Release),
-    Installing,
+    /// Downloading and installing a new version; the app restarts when done.
+    Installing {
+        version: String,
+        progress: Arc<std::sync::Mutex<updater::Progress>>,
+        result: Receiver<String>,
+    },
     Failed(String),
 }
 
@@ -67,7 +71,6 @@ struct RunningExport {
 
 pub struct CutlineApp {
     update: UpdateState,
-    installing: Option<Receiver<CheckResult>>,
     media: Vec<Arc<MediaInfo>>,
     errors: Vec<String>,
     import_tx: Sender<ImportResult>,
@@ -100,7 +103,6 @@ impl CutlineApp {
         });
         let mut app = Self {
             update,
-            installing: None,
             auto_add: open.clone(),
             media: Vec::new(),
             errors: Vec::new(),
@@ -187,7 +189,16 @@ impl CutlineApp {
             if let Ok(result) = rx.try_recv() {
                 self.update = match result {
                     CheckResult::UpToDate => UpdateState::UpToDate,
-                    CheckResult::Available(r) => UpdateState::Available(r),
+                    // Updates install straight away, no questions asked.
+                    CheckResult::Available(r) => {
+                        let version = r.version.to_string();
+                        let (progress, result) = updater::start_install(r);
+                        UpdateState::Installing {
+                            version,
+                            progress,
+                            result,
+                        }
+                    }
                     CheckResult::Failed(e) => UpdateState::Failed(e),
                 };
             }
@@ -302,44 +313,63 @@ impl CutlineApp {
         }
     }
 
-    fn update_bar(&mut self, ui: &mut egui::Ui) {
-        let mut install = None;
-        if let UpdateState::Available(release) = &self.update {
-            ui.horizontal(|ui| {
-                ui.colored_label(
-                    Color32::from_rgb(90, 170, 255),
-                    format!("Version {} is available.", release.version),
-                )
-                .on_hover_text(&release.notes);
-                if ui.button("Update and restart").clicked() {
-                    install = Some(release.clone());
-                }
-            });
+    /// Full-window overlay while an update downloads. Blocks editing: the app
+    /// restarts into the new version as soon as it finishes.
+    fn update_overlay(&mut self, ctx: &egui::Context) {
+        let UpdateState::Installing {
+            version,
+            progress,
+            result,
+        } = &self.update
+        else {
+            return;
+        };
+        if let Ok(err) = result.try_recv() {
+            self.update =
+                UpdateState::Failed(format!("couldn't update ({err}), will retry next launch"));
+            return;
         }
-        if let Some(release) = install {
-            let ctx = ui.ctx().clone();
-            let (tx, rx) = channel();
-            self.update = UpdateState::Installing;
-            std::thread::spawn(move || {
-                let err = updater::install_and_restart(&release)
-                    .err()
-                    .unwrap_or_default();
-                let _ = tx.send(CheckResult::Failed(err));
-                ctx.request_repaint();
+        let p = progress.lock().unwrap().clone();
+        let version = version.clone();
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("update_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                ui.painter()
+                    .rect_filled(rect, 0.0, theme::bg(5).gamma_multiply(0.94));
+                let card = egui::Rect::from_center_size(rect.center(), egui::vec2(420.0, 150.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+                    egui::Frame::window(ui.style())
+                        .inner_margin(20.0)
+                        .show(ui, |ui| {
+                            ui.set_width(380.0);
+                            ui.label(
+                                RichText::new(format!("Updating Cutline to {version}"))
+                                    .size(18.0)
+                                    .strong(),
+                            );
+                            ui.add_space(10.0);
+                            let full = ui.available_width();
+                            theme::progress_button(ui, "Update", Some(p.fraction()), full);
+                            ui.add_space(6.0);
+                            let detail = match p.stage {
+                                "Downloading" => {
+                                    let eta = p
+                                        .eta_seconds()
+                                        .map(|s| format!(" · about {} left", human_secs(s)))
+                                        .unwrap_or_default();
+                                    format!("{} of {}{eta}", mb(p.done as f64), mb(p.total as f64))
+                                }
+                                other => format!("{other}…"),
+                            };
+                            ui.weak(detail);
+                        });
+                });
             });
-            self.installing = Some(rx);
-        }
-        if let UpdateState::Installing = self.update {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Downloading update…");
-            });
-            if let Some(Ok(CheckResult::Failed(e))) = self.installing.as_ref().map(|r| r.try_recv())
-            {
-                self.update = UpdateState::Failed(e);
-                self.installing = None;
-            }
-        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 
     fn media_bin(&mut self, ui: &mut egui::Ui) {
@@ -853,7 +883,6 @@ impl eframe::App for CutlineApp {
                     None => {}
                 }
             });
-            self.update_bar(ui);
         });
 
         egui::Panel::bottom("status").show(ui, |ui| {
@@ -903,6 +932,7 @@ impl eframe::App for CutlineApp {
             self.timeline.selected = None;
         }
         self.export_window(ctx);
+        self.update_overlay(ctx);
         if self.player.clock.playing() {
             ctx.request_repaint();
         }
@@ -940,6 +970,14 @@ fn fps_label(f: f64, source: f64) -> String {
         format!("{f:.0}")
     } else {
         format!("{f:.3}")
+    }
+}
+
+fn human_secs(s: f64) -> String {
+    if s < 60.0 {
+        format!("{:.0} s", s.max(1.0))
+    } else {
+        format!("{:.0} min {:.0} s", (s / 60.0).floor(), s % 60.0)
     }
 }
 
