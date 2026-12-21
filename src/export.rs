@@ -677,6 +677,9 @@ pub fn estimate_by_samples(job: &Job, s: &Settings, cancel: &AtomicBool) -> Resu
     Ok(bytes / seconds * duration)
 }
 
+#[cfg(test)]
+static LAST_ARGS: Mutex<String> = Mutex::new(String::new());
+
 static PASSLOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[allow(clippy::too_many_arguments)]
@@ -714,6 +717,10 @@ fn run(
             return Err("cancelled".into());
         }
         let args = build_args(job, s, video_kbps, output, pass, &passlog);
+        #[cfg(test)]
+        {
+            *LAST_ARGS.lock().unwrap() = args.join(" ");
+        }
         let mut child = command(&ffmpeg_path())
             .args(&args)
             .stdin(Stdio::null())
@@ -819,7 +826,14 @@ mod tests {
         static STAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(240));
-            eprintln!("export test stuck at stage {}", STAGE.load(Ordering::SeqCst));
+            // Raw stderr: the test harness doesn't capture it.
+            use std::io::Write;
+            let msg = format!(
+                "\nexport test stuck at stage {}, last ffmpeg args: {}\n",
+                STAGE.load(Ordering::SeqCst),
+                LAST_ARGS.lock().unwrap()
+            );
+            let _ = std::io::stderr().write_all(msg.as_bytes());
             std::process::exit(3);
         });
         let dir = std::env::temp_dir().join(format!("cutline-export-{}", std::process::id()));
