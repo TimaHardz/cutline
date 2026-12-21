@@ -71,7 +71,12 @@ pub(crate) struct RunningExport {
 pub struct CutlineApp {
     pub(crate) update: UpdateState,
     pub(crate) thumbs: crate::thumbs::Thumbnails,
-    pub(crate) search: String,
+    /// Media bin selection (paths, in click order).
+    pub(crate) bin_selected: Vec<PathBuf>,
+    /// Rubber-band selection in the media bin: start point and what was selected before.
+    pub(crate) bin_marquee: Option<(egui::Pos2, Vec<PathBuf>)>,
+    /// Clip whose crop is being edited in the preview.
+    pub(crate) crop_mode: Option<u64>,
     pub(crate) logo: Option<TextureHandle>,
     pub(crate) media: Vec<Arc<MediaInfo>>,
     pub(crate) errors: Vec<String>,
@@ -145,7 +150,9 @@ impl CutlineApp {
             edit_touched: Instant::now(),
             player: Player::new(cc.egui_ctx.clone()),
             thumbs: crate::thumbs::Thumbnails::new(cc.egui_ctx.clone()),
-            search: String::new(),
+            bin_selected: Vec::new(),
+            bin_marquee: None,
+            crop_mode: None,
             logo: None,
             texture: None,
             export: ExportDialog {
@@ -301,7 +308,7 @@ impl CutlineApp {
     pub(crate) fn add_to_timeline(&mut self, media: Arc<MediaInfo>) {
         self.history.record(&self.timeline);
         let id = self.timeline.append(media);
-        self.view.selected = Some(id);
+        self.view.select(Some(id));
         self.ensure_canvas();
     }
 
@@ -342,21 +349,28 @@ impl CutlineApp {
     }
 
     pub(crate) fn delete_selected(&mut self) {
-        let r = self
-            .selected()
-            .or_else(|| self.target_at(self.player.time()));
-        if let Some(r) = r.filter(|r| !self.locked_track(*r)) {
-            self.history.record(&self.timeline);
-            self.timeline.remove(r);
-            self.view.selected = None;
+        let mut ids = self.view.all_selected();
+        if ids.is_empty() {
+            let r = self.target_at(self.player.time());
+            ids.extend(r.and_then(|r| self.timeline.get(r)).map(|c| c.id));
         }
+        let before = self.timeline.clone();
+        for id in ids {
+            if let Some(r) = self.timeline.find(id).filter(|r| !self.locked_track(*r)) {
+                self.timeline.remove(r);
+            }
+        }
+        if before != self.timeline {
+            self.history.record(&before);
+        }
+        self.view.select(None);
     }
 
     pub(crate) fn detach_audio(&mut self, r: ClipRef) {
         let before = self.timeline.clone();
         if let Some(id) = self.timeline.detach_audio(r) {
             self.history.record(&before);
-            self.view.selected = Some(id);
+            self.view.select(Some(id));
         }
     }
 
@@ -377,9 +391,22 @@ impl CutlineApp {
             ClipAction::Delete => {
                 self.history.record(&self.timeline);
                 self.timeline.remove(r);
-                self.view.selected = None;
+                self.view.select(None);
             }
             ClipAction::DetachAudio => self.detach_audio(r),
+            ClipAction::Crop => {
+                self.player.pause();
+                // Show a frame of the clip being cropped.
+                if let Some(c) = self.timeline.get(r) {
+                    if !c.contains(self.player.time()) {
+                        let t = c.start + c.duration().min(1.0) / 2.0;
+                        self.sync_scene();
+                        self.player.seek(t);
+                    }
+                }
+                self.view.select(Some(id));
+                self.crop_mode = Some(id);
+            }
             ClipAction::ToggleAudio => {
                 self.history.record(&self.timeline);
                 if let Some(c) = self.timeline.get_mut(r) {
@@ -434,8 +461,17 @@ impl CutlineApp {
     }
 
     pub(crate) fn scene(&self) -> Scene {
+        let mut timeline = self.timeline.clone();
+        // While cropping, show the whole frame so the crop box can grow back out.
+        if let Some(c) = self
+            .crop_mode
+            .and_then(|id| timeline.find(id))
+            .and_then(|r| timeline.get_mut(r))
+        {
+            c.transform.crop = [0.0; 4];
+        }
         Scene {
-            timeline: self.timeline.clone(),
+            timeline,
             canvas: self.canvas.map_or((1920, 1080), |c| c.size()),
             background: self.background,
         }
@@ -669,6 +705,9 @@ impl CutlineApp {
         }
         if key(none, Key::J) {
             self.player.seek(t - 5.0);
+        }
+        if self.crop_mode.is_some() && (key(none, Key::Enter) || key(none, Key::Escape)) {
+            self.crop_mode = None;
         }
         if key(none, Key::S) {
             self.split();
@@ -1188,8 +1227,9 @@ impl eframe::App for CutlineApp {
 
         self.maybe_commit_edit(ctx);
         self.sync_scene();
-        if self.selected().is_none() {
-            self.view.selected = None;
+        self.view.prune(&self.timeline);
+        if self.crop_mode.is_some() && self.crop_mode != self.view.selected {
+            self.crop_mode = None;
         }
         self.recovery_window(ctx);
         self.export_window(ctx);

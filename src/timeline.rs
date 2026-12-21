@@ -31,6 +31,11 @@ enum Edge {
 #[derive(Clone, Copy)]
 enum Drag {
     Scrub,
+    /// Rubber-band selection from this point.
+    Marquee {
+        from: Pos2,
+        additive: bool,
+    },
     Trim {
         id: u64,
         edge: Edge,
@@ -61,6 +66,8 @@ pub struct TimelineView {
     pub offset: f64,
     /// Selected clip id.
     pub selected: Option<u64>,
+    /// Other selected clips (multi-select), besides `selected`.
+    pub group: Vec<u64>,
     drag: Option<Drag>,
     context_clip: Option<u64>,
 }
@@ -71,6 +78,7 @@ impl Default for TimelineView {
             zoom: 40.0,
             offset: 0.0,
             selected: None,
+            group: Vec::new(),
             drag: None,
             context_clip: None,
         }
@@ -90,12 +98,59 @@ pub enum ClipAction {
     Delete,
     DetachAudio,
     ToggleAudio,
+    Crop,
 }
 
 /// Waveform resolution: peaks per second of audio (see `thumbs::make_peaks`).
 pub const PEAKS_PER_SECOND: f64 = 50.0;
 
 impl TimelineView {
+    /// Selects one clip (or none), dropping any multi-selection.
+    pub fn select(&mut self, id: Option<u64>) {
+        self.selected = id;
+        self.group.clear();
+    }
+
+    pub fn is_selected(&self, id: u64) -> bool {
+        self.selected == Some(id) || self.group.contains(&id)
+    }
+
+    /// Every selected clip id.
+    pub fn all_selected(&self) -> Vec<u64> {
+        self.selected
+            .iter()
+            .copied()
+            .chain(self.group.iter().copied())
+            .collect()
+    }
+
+    /// Ctrl/Shift-click: adds or removes a clip from the selection.
+    fn toggle(&mut self, id: u64) {
+        if self.selected == Some(id) {
+            self.selected = if self.group.is_empty() {
+                None
+            } else {
+                Some(self.group.remove(0))
+            };
+        } else if let Some(i) = self.group.iter().position(|g| *g == id) {
+            self.group.remove(i);
+        } else if let Some(old) = self.selected.replace(id) {
+            self.group.push(old);
+        }
+    }
+
+    /// Forgets selected clips that no longer exist.
+    pub fn prune(&mut self, timeline: &Timeline) {
+        self.group.retain(|id| timeline.find(*id).is_some());
+        if self.selected.is_some_and(|id| timeline.find(id).is_none()) {
+            self.selected = if self.group.is_empty() {
+                None
+            } else {
+                Some(self.group.remove(0))
+            };
+        }
+    }
+
     pub fn fit(&mut self, duration: f64, width: f32) {
         if duration > 0.0 {
             self.zoom = ((width - HEADER_W - 40.0) / duration as f32).clamp(0.5, 2000.0);
@@ -138,7 +193,10 @@ impl TimelineView {
             }
         }
         let visible = (area.width() / self.zoom) as f64;
-        if playing && (playhead < self.offset || playhead > self.offset + visible * 0.95) {
+        if playing
+            && self.drag.is_none()
+            && (playhead < self.offset || playhead > self.offset + visible * 0.95)
+        {
             self.offset = playhead - visible * 0.1;
         }
         self.offset = self.offset.clamp(0.0, (duration - visible * 0.5).max(0.0));
@@ -238,11 +296,20 @@ impl TimelineView {
         }
 
         let min_len = 1.0 / fps.max(1.0);
+        let additive = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift || i.modifiers.command);
+        // If the button was released somewhere we never heard about (outside
+        // the window), end the drag instead of following the pointer forever.
+        if self.drag.is_some() && !resp.dragged() && !resp.drag_started() && !resp.drag_stopped() {
+            self.drag = None;
+        }
         if resp.drag_started() {
             let p = resp.interact_pointer_pos().unwrap_or_default();
-            self.drag = Some(if let Some((id, edge)) = hover_edge {
+            let on_ruler = p.y < rect.top() + RULER_H + 14.0;
+            self.drag = Some(if on_ruler || p.x < area.left() {
+                Drag::Scrub
+            } else if let Some((id, edge)) = hover_edge {
                 history.record(timeline);
-                self.selected = Some(id);
+                self.select(Some(id));
                 let c = timeline.get(timeline.find(id).unwrap()).unwrap();
                 let orig = if edge == Edge::Left {
                     c.src_in
@@ -256,7 +323,9 @@ impl TimelineView {
                     start_x: p.x,
                 }
             } else if let Some((id, kind)) = hover_clip {
-                self.selected = Some(id);
+                if !self.is_selected(id) {
+                    self.select(Some(id));
+                }
                 let c = timeline.get(timeline.find(id).unwrap()).unwrap();
                 Drag::Move {
                     id,
@@ -267,14 +336,30 @@ impl TimelineView {
                     ghost: None,
                 }
             } else {
-                Drag::Scrub
+                Drag::Marquee { from: p, additive }
             });
         }
 
         if resp.dragged() {
             if let Some(p) = resp.interact_pointer_pos() {
                 match &mut self.drag {
-                    Some(Drag::Scrub) => out.seek = Some(t_of(p.x).min(duration)),
+                    Some(Drag::Scrub) => {
+                        // Past either edge, scroll at a steady pace instead of
+                        // jumping to wherever the pointer is.
+                        let dt = ui.input(|i| i.stable_dt).min(0.05) as f64;
+                        let speed = visible * 1.5 * dt;
+                        if p.x > area.right() {
+                            self.offset =
+                                (self.offset + speed).min((duration - visible * 0.5).max(0.0));
+                        } else if p.x < area.left() && self.offset > 0.0 {
+                            self.offset = (self.offset - speed).max(0.0);
+                        }
+                        let x = p.x.clamp(area.left(), area.right());
+                        let t = self.offset + ((x - area.left()) / zoom) as f64;
+                        out.seek = Some(t.clamp(0.0, duration));
+                        ui.ctx().request_repaint();
+                    }
+                    Some(Drag::Marquee { .. }) => {}
                     Some(Drag::Trim {
                         id,
                         edge,
@@ -357,6 +442,46 @@ impl TimelineView {
             }
         }
 
+        // Rubber-band selection: every clip the box touches.
+        if let Some(Drag::Marquee { from, additive }) = self.drag {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let band = Rect::from_two_pos(from, p);
+                let mut hits = Vec::new();
+                for row in &rows {
+                    let lane = row.rect.shrink2(Vec2::new(0.0, 2.0));
+                    for clip in &timeline.tracks(row.kind)[row.track].clips {
+                        let r = Rect::from_x_y_ranges(
+                            x_of(clip.start)..=x_of(clip.end()),
+                            lane.y_range(),
+                        );
+                        if r.intersects(band) {
+                            hits.push(clip.id);
+                        }
+                    }
+                }
+                if !additive {
+                    self.select(None);
+                }
+                for id in hits {
+                    if !self.is_selected(id) {
+                        if self.selected.is_none() {
+                            self.selected = Some(id);
+                        } else {
+                            self.group.push(id);
+                        }
+                    }
+                }
+                let fill = theme::main().gamma_multiply(0.15);
+                painter.rect_filled(band, 3.0, fill);
+                painter.rect_stroke(
+                    band,
+                    3.0,
+                    Stroke::new(1.0, theme::main_light()),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+
         if resp.drag_stopped() {
             if let Some(Drag::Move {
                 id,
@@ -376,9 +501,12 @@ impl TimelineView {
         if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 match hover_clip.or(hover_edge.map(|(id, _)| (id, TrackKind::Video))) {
-                    Some((id, _)) => self.selected = Some(id),
+                    Some((id, _)) if additive => self.toggle(id),
+                    Some((id, _)) => self.select(Some(id)),
                     None => {
-                        self.selected = None;
+                        if !additive {
+                            self.select(None);
+                        }
                         if p.x >= area.left() {
                             out.seek = Some(t_of(p.x).min(duration));
                         }
@@ -389,7 +517,9 @@ impl TimelineView {
         if resp.secondary_clicked() {
             self.context_clip = hover_clip.map(|(id, _)| id);
             if let Some(id) = self.context_clip {
-                self.selected = Some(id);
+                if !self.is_selected(id) {
+                    self.select(Some(id));
+                }
             }
         }
         if let Some(id) = self.context_clip {
@@ -398,6 +528,13 @@ impl TimelineView {
                 let Some(clip) = &clip else { return };
                 if ui.button("✂ Split at playhead").clicked() {
                     out.action = Some((ClipAction::Split, id));
+                    ui.close();
+                }
+                let on_video = timeline
+                    .find(id)
+                    .is_some_and(|r| r.kind == TrackKind::Video);
+                if on_video && clip.media.video.is_some() && ui.button("⛶ Crop").clicked() {
+                    out.action = Some((ClipAction::Crop, id));
                     ui.close();
                 }
                 if clip.media.video.is_some() && clip.media.audio.is_some() {
@@ -426,36 +563,54 @@ impl TimelineView {
             });
         }
 
-        // Files dragged in from the media bin.
-        if let Some(media) = egui::DragAndDrop::payload::<Arc<MediaInfo>>(ui.ctx()) {
+        // Files dragged in from the media bin (one or several).
+        if let Some(files) = egui::DragAndDrop::payload::<MediaDrag>(ui.ctx()) {
             if let Some(p) = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p)) {
-                let kind = if media.video.is_some() {
-                    TrackKind::Video
-                } else {
-                    TrackKind::Audio
-                };
-                let track = row_for(&rows, kind, p.y, timeline);
-                let len = if media.is_image() {
-                    crate::model::IMAGE_CLIP_SECONDS
-                } else {
-                    media.duration_s
-                };
                 let start = t_of(p.x);
-                self.paint_ghost(
-                    &painter.with_clip_rect(area),
-                    &rows,
-                    kind,
-                    track,
-                    x_of(start),
-                    x_of(start + len),
-                );
-                if ui.input(|i| i.pointer.any_released()) {
-                    if let Some(media) = egui::DragAndDrop::take_payload::<Arc<MediaInfo>>(ui.ctx())
-                    {
-                        history.record(timeline);
-                        let id = timeline.insert((*media).clone(), kind, track, start);
-                        self.selected = Some(id);
+                let mut t = start;
+                let mut placed = Vec::new();
+                for media in &files.0 {
+                    let kind = if media.video.is_some() {
+                        TrackKind::Video
+                    } else {
+                        TrackKind::Audio
+                    };
+                    let track = row_for(&rows, kind, p.y, timeline);
+                    let len = if media.is_image() {
+                        crate::model::IMAGE_CLIP_SECONDS
+                    } else {
+                        media.duration_s
+                    };
+                    self.paint_ghost(
+                        &painter.with_clip_rect(area),
+                        &rows,
+                        kind,
+                        track,
+                        x_of(t),
+                        x_of(t + len),
+                    );
+                    placed.push((media.clone(), kind, track, t));
+                    t += len;
+                }
+                if ui.input(|i| i.pointer.any_released())
+                    && egui::DragAndDrop::take_payload::<MediaDrag>(ui.ctx()).is_some()
+                {
+                    history.record(timeline);
+                    let mut ids = Vec::new();
+                    for (media, kind, track, at) in placed {
+                        // On the magnetic main track each file goes after the previous one.
+                        let at = if Timeline::is_main(kind, track) {
+                            ids.last()
+                                .and_then(|id| timeline.find(*id))
+                                .and_then(|r| timeline.get(r))
+                                .map_or(at, |c| c.end() - 0.001)
+                        } else {
+                            at
+                        };
+                        ids.push(timeline.insert(media, kind, track, at));
                     }
+                    self.select(ids.first().copied());
+                    self.group = ids.into_iter().skip(1).collect();
                 }
             }
         }
@@ -689,7 +844,7 @@ impl TimelineView {
         if dim {
             painter.rect_filled(r, radius, Color32::from_black_alpha(140));
         }
-        let (w, c) = if self.selected == Some(clip.id) {
+        let (w, c) = if self.is_selected(clip.id) {
             (2.0, theme::main_light())
         } else {
             (1.0, Color32::from_black_alpha(120))
@@ -821,9 +976,12 @@ pub fn rows_height(timeline: &Timeline) -> f32 {
         + 8.0
 }
 
+/// Media being dragged from the bin onto the timeline.
+pub struct MediaDrag(pub Vec<Arc<MediaInfo>>);
+
 /// Media bin tiles call this to let their media be dragged onto the timeline.
-pub fn set_drag_payload(resp: &egui::Response, media: &Arc<MediaInfo>) {
-    resp.dnd_set_drag_payload(media.clone());
+pub fn set_drag_payload(resp: &egui::Response, media: Vec<Arc<MediaInfo>>) {
+    resp.dnd_set_drag_payload(MediaDrag(media));
 }
 
 /// Resolves the selected clip id to its address.

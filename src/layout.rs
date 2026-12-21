@@ -86,10 +86,138 @@ pub fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Re
     }
 }
 
+/// Player control icons, drawn as shapes so they look the same on every system.
+#[derive(Clone, Copy)]
+enum Icon {
+    Play,
+    Pause,
+    StepBack,
+    StepForward,
+    ToStart,
+    ToEnd,
+    Scissors,
+    Undo,
+    Redo,
+}
+
+fn paint_icon(p: &egui::Painter, c: egui::Pos2, icon: Icon, s: f32, color: Color32) {
+    use egui::epaint::PathShape;
+    // Triangle pointing right (dir = 1) or left (dir = -1), centred on `at`.
+    let tri = |at: egui::Pos2, w: f32, h: f32, dir: f32| {
+        let pts = vec![
+            pos2(at.x - dir * w / 2.0, at.y - h / 2.0),
+            pos2(at.x + dir * w / 2.0, at.y),
+            pos2(at.x - dir * w / 2.0, at.y + h / 2.0),
+        ];
+        p.add(PathShape::convex_polygon(pts, color, Stroke::NONE));
+    };
+    let bar = |x: f32, w: f32, h: f32| {
+        p.rect_filled(Rect::from_center_size(pos2(x, c.y), vec2(w, h)), 1.0, color);
+    };
+    match icon {
+        // Nudged right: a centred triangle looks left-heavy.
+        Icon::Play => tri(c + vec2(s * 0.08, 0.0), s * 0.8, s, 1.0),
+        Icon::Pause => {
+            bar(c.x - s * 0.22, s * 0.26, s);
+            bar(c.x + s * 0.22, s * 0.26, s);
+        }
+        Icon::StepBack => tri(c, s * 0.75, s, -1.0),
+        Icon::StepForward => tri(c, s * 0.75, s, 1.0),
+        Icon::ToStart | Icon::ToEnd => {
+            let dir = if matches!(icon, Icon::ToEnd) {
+                1.0
+            } else {
+                -1.0
+            };
+            let w = s * 0.5;
+            tri(c + vec2(-dir * w * 0.45, 0.0), w, s * 0.8, dir);
+            tri(c + vec2(dir * w * 0.45, 0.0), w, s * 0.8, dir);
+            bar(c.x + dir * (w * 0.95 + s * 0.06), s * 0.12, s * 0.8);
+        }
+        Icon::Scissors => {
+            let line = Stroke::new((s * 0.11).max(1.3), color);
+            let r = s * 0.17;
+            let top = c + vec2(-s * 0.32, -s * 0.26);
+            let bottom = c + vec2(-s * 0.32, s * 0.26);
+            p.circle_stroke(top, r, line);
+            p.circle_stroke(bottom, r, line);
+            // Blades cross just right of the handles.
+            p.line_segment(
+                [top + vec2(r * 0.8, r * 0.6), c + vec2(s * 0.5, s * 0.22)],
+                line,
+            );
+            p.line_segment(
+                [
+                    bottom + vec2(r * 0.8, -r * 0.6),
+                    c + vec2(s * 0.5, -s * 0.22),
+                ],
+                line,
+            );
+        }
+        Icon::Undo | Icon::Redo => {
+            let dir = if matches!(icon, Icon::Redo) {
+                -1.0
+            } else {
+                1.0
+            };
+            let line = Stroke::new((s * 0.12).max(1.4), color);
+            let r = s * 0.36;
+            let centre = c + vec2(0.0, s * 0.1);
+            // An arc over the top, ending in an arrow head on the left (undo) or right (redo).
+            let pts: Vec<egui::Pos2> = (0..=12)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (i as f32 / 12.0);
+                    pos2(centre.x - dir * r * a.cos(), centre.y - r * a.sin() * 0.9)
+                })
+                .collect();
+            let tip = pts[0];
+            p.add(egui::Shape::line(pts, line));
+            let head = vec![
+                tip + vec2(-dir * s * 0.2, -s * 0.05),
+                tip + vec2(dir * s * 0.2, -s * 0.05),
+                tip + vec2(0.0, s * 0.25),
+            ];
+            p.add(PathShape::convex_polygon(head, color, Stroke::NONE));
+        }
+    }
+}
+
+/// Toolbar button with a drawn icon and an optional label.
+fn tool_button(ui: &mut egui::Ui, icon: Icon, label: &str, hint: &str) -> egui::Response {
+    let font = FontId::proportional(13.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::from_gray(220));
+    let icon_w = 14.0;
+    let gap = if label.is_empty() { 0.0 } else { 6.0 };
+    let size = vec2(icon_w + gap + galley.size().x + 20.0, 26.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if resp.is_pointer_button_down_on() {
+        theme::bg(1)
+    } else if resp.hovered() {
+        theme::bg(2)
+    } else {
+        theme::bg(3)
+    };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    let ic = pos2(rect.left() + 10.0 + icon_w / 2.0, rect.center().y);
+    paint_icon(ui.painter(), ic, icon, icon_w, Color32::from_gray(220));
+    ui.painter().galley(
+        pos2(
+            rect.left() + 10.0 + icon_w + gap,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        Color32::from_gray(220),
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
+}
+
 /// Round icon button (used for player controls).
 fn round_button(
     ui: &mut egui::Ui,
-    icon: &str,
+    icon: Icon,
     size: f32,
     filled: bool,
     hint: &str,
@@ -102,18 +230,14 @@ fn round_button(
         (false, false) => Color32::TRANSPARENT,
     };
     ui.painter().circle_filled(rect.center(), size / 2.0, fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icon,
-        FontId::proportional(size * 0.42),
-        if filled {
-            Color32::WHITE
-        } else {
-            Color32::from_gray(210)
-        },
-    );
-    resp.on_hover_text(hint)
+    let (glyph, color) = if filled {
+        (size * 0.36, Color32::WHITE)
+    } else {
+        (size * 0.34, Color32::from_gray(200))
+    };
+    paint_icon(ui.painter(), rect.center(), icon, glyph, color);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
 }
 
 impl CutlineApp {
@@ -246,14 +370,6 @@ impl CutlineApp {
             }
         });
         ui.add_space(6.0);
-        if !self.media.is_empty() {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("🔍 Search")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(6.0);
-        }
         if !self.errors.is_empty() {
             egui::Frame::new()
                 .fill(theme::danger().gamma_multiply(0.18))
@@ -273,89 +389,147 @@ impl CutlineApp {
                 });
             ui.add_space(6.0);
         }
-        if self.media.is_empty() {
-            self.empty_bin(ui);
-            return;
-        }
-
-        let query = self.search.to_lowercase();
-        let shown: Vec<Arc<MediaInfo>> = self
-            .media
-            .iter()
-            .filter(|m| query.is_empty() || m.file_name().to_lowercase().contains(&query))
-            .cloned()
-            .collect();
-        let mut add = None;
+        let media = self.media.clone();
+        let additive = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift || i.modifiers.command);
+        let mut add: Vec<Arc<MediaInfo>> = Vec::new();
+        let mut import = false;
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
                 let cols = if ui.available_width() > 360.0 { 3 } else { 2 };
                 let w = (ui.available_width() - GAP * (cols - 1) as f32) / cols as f32;
-                for row in shown.chunks(cols) {
+                let tile_h = w * 9.0 / 16.0 + 38.0;
+                let count = media.len() + 1; // the import tile comes first
+                let rows = count.div_ceil(cols);
+                let content = Rect::from_min_size(
+                    ui.cursor().min,
+                    vec2(
+                        ui.available_width(),
+                        (rows as f32 * (tile_h + GAP)).max(ui.available_height()),
+                    ),
+                );
+                // Empty space behind the tiles: drag there to select a group.
+                let bg = ui.interact(
+                    content,
+                    ui.scope_id().with("bin_bg"),
+                    Sense::click_and_drag(),
+                );
+                let mut tiles: Vec<(std::path::PathBuf, Rect)> = Vec::new();
+                let items: Vec<Option<&Arc<MediaInfo>>> = std::iter::once(None)
+                    .chain(media.iter().map(Some))
+                    .collect();
+                for row in items.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
-                        for m in row {
-                            if self.media_tile(ui, m, w) {
-                                add = Some(m.clone());
+                        for item in row {
+                            match item {
+                                None => import |= import_tile(ui, w, tile_h).clicked(),
+                                Some(m) => {
+                                    let (rect, wants_add) = self.media_tile(ui, m, w, additive);
+                                    tiles.push((m.path.clone(), rect));
+                                    if wants_add {
+                                        add = self.bin_group(m);
+                                    }
+                                }
                             }
                         }
                     });
                     ui.add_space(GAP);
                 }
+                if media.is_empty() {
+                    ui.label(
+                        RichText::new("Drop videos, audio or images anywhere in the window.")
+                            .size(12.0)
+                            .weak(),
+                    );
+                }
+
+                if bg.drag_started() {
+                    if let Some(p) = bg.interact_pointer_pos() {
+                        let keep = if additive {
+                            self.bin_selected.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        self.bin_marquee = Some((p, keep));
+                    }
+                }
+                if let (Some((from, keep)), Some(p)) =
+                    (&self.bin_marquee, bg.interact_pointer_pos())
+                {
+                    let band = Rect::from_two_pos(*from, p);
+                    let mut sel = keep.clone();
+                    for (path, r) in &tiles {
+                        if r.intersects(band) && !sel.contains(path) {
+                            sel.push(path.clone());
+                        }
+                    }
+                    self.bin_selected = sel;
+                    ui.painter()
+                        .rect_filled(band, 3.0, theme::main().gamma_multiply(0.15));
+                    ui.painter().rect_stroke(
+                        band,
+                        3.0,
+                        Stroke::new(1.0, theme::main_light()),
+                        StrokeKind::Inside,
+                    );
+                }
+                if bg.drag_stopped() || !bg.dragged() {
+                    self.bin_marquee = None;
+                }
+                if bg.clicked() && !additive {
+                    self.bin_selected.clear();
+                }
             });
-        if let Some(m) = add {
+        if import {
+            self.run_import_choice(Some(false), ui.ctx());
+        }
+        for m in add {
             self.add_to_timeline(m);
         }
     }
 
-    fn empty_bin(&mut self, ui: &mut egui::Ui) {
-        let (rect, resp) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 180.0), Sense::click());
-        let stroke_color = if resp.hovered() {
-            theme::main()
+    /// The tile plus the rest of the selection, in bin order, if the tile is selected.
+    fn bin_group(&self, m: &Arc<MediaInfo>) -> Vec<Arc<MediaInfo>> {
+        if self.bin_selected.contains(&m.path) {
+            self.media
+                .iter()
+                .filter(|x| self.bin_selected.contains(&x.path))
+                .cloned()
+                .collect()
         } else {
-            theme::bg(1)
-        };
-        ui.painter().rect_stroke(
-            rect,
-            10.0,
-            Stroke::new(1.5, stroke_color),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            rect.center() - vec2(0.0, 18.0),
-            Align2::CENTER_CENTER,
-            "＋",
-            FontId::proportional(30.0),
-            theme::main_light(),
-        );
-        ui.painter().text(
-            rect.center() + vec2(0.0, 14.0),
-            Align2::CENTER_CENTER,
-            "Drop videos, audio or images",
-            FontId::proportional(13.0),
-            Color32::from_gray(200),
-        );
-        ui.painter().text(
-            rect.center() + vec2(0.0, 32.0),
-            Align2::CENTER_CENTER,
-            "or click to browse",
-            FontId::proportional(12.0),
-            Color32::from_gray(130),
-        );
-        if resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
-            self.run_import_choice(Some(false), ui.ctx());
+            vec![m.clone()]
         }
     }
 
-    /// One media tile. Returns true when the user asks to add it to the timeline.
-    fn media_tile(&self, ui: &mut egui::Ui, m: &Arc<MediaInfo>, w: f32) -> bool {
+    /// One media tile. Returns its rect and whether the user asked to add it
+    /// (with the rest of the selection) to the timeline.
+    fn media_tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        m: &Arc<MediaInfo>,
+        w: f32,
+        additive: bool,
+    ) -> (Rect, bool) {
         let thumb_h = w * 9.0 / 16.0;
         let (rect, resp) = ui.allocate_exact_size(vec2(w, thumb_h + 38.0), Sense::click_and_drag());
-        crate::timeline::set_drag_payload(&resp, m);
+        if resp.drag_started() && !self.bin_selected.contains(&m.path) {
+            self.bin_selected = vec![m.path.clone()];
+        }
+        crate::timeline::set_drag_payload(&resp, self.bin_group(m));
+        if resp.clicked() {
+            if additive {
+                match self.bin_selected.iter().position(|p| *p == m.path) {
+                    Some(i) => {
+                        self.bin_selected.remove(i);
+                    }
+                    None => self.bin_selected.push(m.path.clone()),
+                }
+            } else {
+                self.bin_selected = vec![m.path.clone()];
+            }
+        }
+        let is_selected = self.bin_selected.contains(&m.path);
         let thumb = Rect::from_min_size(rect.min, vec2(w, thumb_h));
         let p = ui.painter();
         p.rect_filled(thumb, 8.0, theme::bg(5));
@@ -401,15 +575,12 @@ impl CutlineApp {
             p.galley(badge.min + vec2(4.0, 2.0), g, Color32::WHITE);
         }
         let hovered = resp.hovered();
-        p.rect_stroke(
-            thumb,
-            8.0,
-            Stroke::new(
-                if hovered { 2.0 } else { 1.0 },
-                if hovered { theme::main() } else { theme::bg(3) },
-            ),
-            StrokeKind::Inside,
-        );
+        let (width, color) = match (is_selected, hovered) {
+            (true, _) => (2.5, theme::accent()),
+            (false, true) => (2.0, theme::main()),
+            (false, false) => (1.0, theme::bg(3)),
+        };
+        p.rect_stroke(thumb, 8.0, Stroke::new(width, color), StrokeKind::Inside);
         // "+" add button on hover.
         let mut add = resp.double_clicked();
         if hovered {
@@ -466,7 +637,7 @@ impl CutlineApp {
             "{}\nDouble-click or + to add at the end, or drag onto the timeline",
             m.path.display()
         ));
-        add
+        (rect, add)
     }
 
     pub(crate) fn preview(&mut self, ui: &mut egui::Ui) {
@@ -551,16 +722,16 @@ impl CutlineApp {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if round_button(ui, "⏮", 32.0, false, "Go to start (Home)").clicked() {
+                if round_button(ui, Icon::ToStart, 32.0, false, "Go to start (Home)").clicked() {
                     seek = Some(0.0);
                 }
-                if round_button(ui, "◀", 32.0, false, "Previous frame (←)").clicked() {
+                if round_button(ui, Icon::StepBack, 32.0, false, "Previous frame (←)").clicked() {
                     seek = Some(t - 1.0 / fps);
                 }
                 let playing = self.player.clock.playing();
                 if round_button(
                     ui,
-                    if playing { "⏸" } else { "▶" },
+                    if playing { Icon::Pause } else { Icon::Play },
                     44.0,
                     true,
                     "Play / pause (Space)",
@@ -569,10 +740,10 @@ impl CutlineApp {
                 {
                     self.player.toggle();
                 }
-                if round_button(ui, "▶", 32.0, false, "Next frame (→)").clicked() {
+                if round_button(ui, Icon::StepForward, 32.0, false, "Next frame (→)").clicked() {
                     seek = Some(t + 1.0 / fps);
                 }
-                if round_button(ui, "⏭", 32.0, false, "Go to end (End)").clicked() {
+                if round_button(ui, Icon::ToEnd, 32.0, false, "Go to end (End)").clicked() {
                     seek = Some(duration);
                 }
             },
@@ -592,6 +763,10 @@ impl CutlineApp {
         scale: f32,
         canvas: (u32, u32),
     ) {
+        if let Some(id) = self.crop_mode {
+            self.crop_edit(ui, resp, rect, scale, canvas, id);
+            return;
+        }
         let t = self.player.time();
         let to_screen = |r: [f32; 4]| {
             Rect::from_min_size(
@@ -620,11 +795,12 @@ impl CutlineApp {
                 // Keep the current selection when pressing inside it, so a
                 // layer under another one can still be dragged.
                 if !selected_rect.is_some_and(|r| r.contains(pos)) {
-                    self.view.selected = layers
+                    let hit = layers
                         .iter()
                         .rev()
                         .find(|(_, r)| r.contains(pos))
                         .map(|(id, _)| *id);
+                    self.view.select(hit);
                 }
             }
         }
@@ -708,6 +884,229 @@ impl CutlineApp {
             sel_rect.right_bottom(),
         ] {
             p.circle_filled(c, 4.0, theme::accent());
+        }
+    }
+
+    /// Crop mode (from the clip's right-click menu): the whole frame is
+    /// shown, and the crop box is dragged by its edges, corners or middle.
+    fn crop_edit(
+        &mut self,
+        ui: &mut egui::Ui,
+        resp: &egui::Response,
+        rect: Rect,
+        scale: f32,
+        canvas: (u32, u32),
+        id: u64,
+    ) {
+        let Some(r) = self.timeline.find(id) else {
+            self.crop_mode = None;
+            return;
+        };
+        let Some(clip) = self.timeline.get(r).cloned() else {
+            return;
+        };
+        let Some(v) = clip.media.video.as_ref() else {
+            self.crop_mode = None;
+            return;
+        };
+        let mut whole = clip.transform;
+        whole.crop = [0.0; 4];
+        let pl = whole.placement((v.width, v.height), canvas);
+        let full = Rect::from_min_size(
+            rect.min + vec2(pl.full[0], pl.full[1]) * scale,
+            vec2(pl.full[2], pl.full[3]) * scale,
+        );
+        // Crop as seen on screen (flips swap which side is which).
+        let tr = clip.transform;
+        let to_screen = |c: [f32; 4]| {
+            let [l, t, r, b] = c;
+            [
+                if tr.flip_h { r } else { l },
+                if tr.flip_v { b } else { t },
+                if tr.flip_h { l } else { r },
+                if tr.flip_v { t } else { b },
+            ]
+        };
+        let shown = to_screen(tr.crop); // the mapping is its own inverse
+        let boxr = Rect::from_min_max(
+            pos2(
+                full.left() + shown[0] * full.width(),
+                full.top() + shown[1] * full.height(),
+            ),
+            pos2(
+                full.right() - shown[2] * full.width(),
+                full.bottom() - shown[3] * full.height(),
+            ),
+        );
+
+        // Which parts of the box the pointer grabs: bits for left, top, right, bottom; 0 = move.
+        const GRAB: f32 = 10.0;
+        let grab_at = |p: egui::Pos2| -> Option<u8> {
+            if !boxr.expand(GRAB).contains(p) {
+                return None;
+            }
+            let mut g = 0;
+            if (p.x - boxr.left()).abs() < GRAB {
+                g |= 1;
+            }
+            if (p.y - boxr.top()).abs() < GRAB {
+                g |= 2;
+            }
+            if (p.x - boxr.right()).abs() < GRAB {
+                g |= 4;
+            }
+            if (p.y - boxr.bottom()).abs() < GRAB {
+                g |= 8;
+            }
+            Some(g)
+        };
+        let cursor_for = |g: u8| match g {
+            0 => egui::CursorIcon::Move,
+            1 | 4 => egui::CursorIcon::ResizeHorizontal,
+            2 | 8 => egui::CursorIcon::ResizeVertical,
+            3 | 12 => egui::CursorIcon::ResizeNwSe,
+            _ => egui::CursorIcon::ResizeNeSw,
+        };
+        let state_id = resp.id.with("crop_drag");
+        if resp.drag_started() {
+            // Where the button went down, not where the drag was recognised.
+            let origin = ui
+                .input(|i| i.pointer.press_origin())
+                .or(resp.interact_pointer_pos());
+            if let Some(g) = origin.and_then(grab_at) {
+                let start = origin.unwrap_or_default();
+                ui.data_mut(|d| d.insert_temp(state_id, (g, shown, start)));
+            }
+        }
+        let before = self.timeline.clone();
+        let dragging: Option<(u8, [f32; 4], egui::Pos2)> = ui.data(|d| d.get_temp(state_id));
+        if let (true, Some((g, start, from)), Some(p)) =
+            (resp.dragged(), dragging, resp.interact_pointer_pos())
+        {
+            ui.ctx().set_cursor_icon(cursor_for(g));
+            let dx = (p.x - from.x) / full.width().max(1.0);
+            let dy = (p.y - from.y) / full.height().max(1.0);
+            const MIN: f32 = 0.05;
+            let mut c = start;
+            if g == 0 {
+                let dx = dx.clamp(-start[0], start[2]);
+                let dy = dy.clamp(-start[1], start[3]);
+                c = [start[0] + dx, start[1] + dy, start[2] - dx, start[3] - dy];
+            } else {
+                if g & 1 != 0 {
+                    c[0] = (start[0] + dx).clamp(0.0, 1.0 - start[2] - MIN);
+                }
+                if g & 4 != 0 {
+                    c[2] = (start[2] - dx).clamp(0.0, 1.0 - start[0] - MIN);
+                }
+                if g & 2 != 0 {
+                    c[1] = (start[1] + dy).clamp(0.0, 1.0 - start[3] - MIN);
+                }
+                if g & 8 != 0 {
+                    c[3] = (start[3] - dy).clamp(0.0, 1.0 - start[1] - MIN);
+                }
+            }
+            if let Some(clip) = self.timeline.get_mut(r) {
+                clip.transform.crop = to_screen(c);
+            }
+        } else if let Some(g) = resp.hover_pos().and_then(grab_at) {
+            ui.ctx().set_cursor_icon(cursor_for(g));
+        }
+        if resp.drag_stopped() {
+            ui.data_mut(|d| d.remove::<(u8, [f32; 4], egui::Pos2)>(state_id));
+        }
+        self.track_edit(before);
+
+        // Dim what gets cut away, then the box, thirds and handles.
+        let p = ui.painter().with_clip_rect(rect);
+        let shade = Color32::from_black_alpha(150);
+        p.rect_filled(
+            Rect::from_x_y_ranges(full.x_range(), full.top()..=boxr.top()),
+            0.0,
+            shade,
+        );
+        p.rect_filled(
+            Rect::from_x_y_ranges(full.x_range(), boxr.bottom()..=full.bottom()),
+            0.0,
+            shade,
+        );
+        p.rect_filled(
+            Rect::from_x_y_ranges(full.left()..=boxr.left(), boxr.y_range()),
+            0.0,
+            shade,
+        );
+        p.rect_filled(
+            Rect::from_x_y_ranges(boxr.right()..=full.right(), boxr.y_range()),
+            0.0,
+            shade,
+        );
+        let thin = Stroke::new(1.0, Color32::from_white_alpha(70));
+        for k in [1.0 / 3.0, 2.0 / 3.0] {
+            p.vline(boxr.left() + boxr.width() * k, boxr.y_range(), thin);
+            p.hline(boxr.x_range(), boxr.top() + boxr.height() * k, thin);
+        }
+        p.rect_stroke(
+            boxr,
+            0.0,
+            Stroke::new(1.5, Color32::WHITE),
+            StrokeKind::Inside,
+        );
+        let accent = theme::accent();
+        for (c, horizontal) in [
+            (boxr.center_top(), true),
+            (boxr.center_bottom(), true),
+            (boxr.left_center(), false),
+            (boxr.right_center(), false),
+        ] {
+            let size = if horizontal {
+                vec2(22.0, 5.0)
+            } else {
+                vec2(5.0, 22.0)
+            };
+            p.rect_filled(Rect::from_center_size(c, size), 2.0, accent);
+        }
+        for c in [
+            boxr.left_top(),
+            boxr.right_top(),
+            boxr.left_bottom(),
+            boxr.right_bottom(),
+        ] {
+            p.circle_filled(c, 5.0, accent);
+        }
+
+        // Toolbar along the top of the preview.
+        let bar = Rect::from_center_size(rect.center_top() + vec2(0.0, 22.0), vec2(300.0, 32.0));
+        let mut done = false;
+        let mut reset = false;
+        // A child that takes no space, so the player bar below stays put.
+        let mut bar_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(bar)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        egui::Frame::new()
+            .fill(theme::bg(4).gamma_multiply(0.95))
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(&mut bar_ui, |ui| {
+                ui.label(RichText::new("Crop").strong());
+                ui.add_space(6.0);
+                reset = ui.button("Reset").clicked();
+                done = primary_button(ui, "Done", true)
+                    .on_hover_text("Enter")
+                    .clicked();
+            });
+        if reset {
+            let before = self.timeline.clone();
+            if let Some(clip) = self.timeline.get_mut(r) {
+                clip.transform.crop = [0.0; 4];
+            }
+            if before != self.timeline {
+                self.history.record(&before);
+            }
+        }
+        if done {
+            self.crop_mode = None;
         }
     }
 
@@ -807,7 +1206,7 @@ impl CutlineApp {
             section_title(ui, "Clip");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("✕").on_hover_text("Deselect").clicked() {
-                    self.view.selected = None;
+                    self.view.select(None);
                 }
             });
         });
@@ -912,24 +1311,6 @@ impl CutlineApp {
                         });
                         ui.end_row();
                     });
-                ui.add_space(10.0);
-                sub_title(ui, "Crop");
-                egui::Grid::new("crop")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        for (i, name) in ["Left", "Top", "Right", "Bottom"].iter().enumerate() {
-                            field_label(ui, name);
-                            // Opposite sides together leave at least 5% visible.
-                            let other = tr.crop[(i + 2) % 4];
-                            let max = (0.95 - other).max(0.0);
-                            percent_slider(ui, &mut tr.crop[i], 0.0..=max);
-                            ui.end_row();
-                        }
-                    });
-                if tr.crop != [0.0; 4] && ui.small_button("Clear crop").clicked() {
-                    tr.crop = [0.0; 4];
-                }
                 ui.add_space(10.0);
             }
 
@@ -1133,23 +1514,19 @@ impl CutlineApp {
     pub(crate) fn timeline_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if ui.button("↶").on_hover_text("Undo (Ctrl+Z)").clicked() {
+            if tool_button(ui, Icon::Undo, "", "Undo (Ctrl+Z)").clicked() {
                 self.commit_edit();
                 self.history.undo(&mut self.timeline);
             }
-            if ui.button("↷").on_hover_text("Redo (Ctrl+Y)").clicked() {
+            if tool_button(ui, Icon::Redo, "", "Redo (Ctrl+Y)").clicked() {
                 self.commit_edit();
                 self.history.redo(&mut self.timeline);
             }
             ui.separator();
-            if ui
-                .button("✂ Split")
-                .on_hover_text("Split at the playhead (S)")
-                .clicked()
-            {
+            if tool_button(ui, Icon::Scissors, "Split", "Split at the playhead (S)").clicked() {
                 self.split();
             }
-            if theme::hold_button(ui, "🗑 Delete", theme::danger()).changed() {
+            if theme::hold_button(ui, "Hold to delete", theme::danger()).changed() {
                 self.delete_selected();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1168,7 +1545,6 @@ impl CutlineApp {
                         .trailing_fill(true),
                 )
                 .on_hover_text("Zoom (Ctrl+mouse wheel)");
-                ui.label(RichText::new("🔍").color(Color32::from_gray(150)));
             });
         });
         ui.add_space(6.0);
@@ -1224,6 +1600,48 @@ impl CutlineApp {
             );
         }
     }
+}
+
+/// The always-present "Import" square at the start of the media bin.
+fn import_tile(ui: &mut egui::Ui, w: f32, h: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let thumb = Rect::from_min_size(rect.min, vec2(w, w * 9.0 / 16.0));
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    p.rect_filled(
+        thumb,
+        8.0,
+        if hovered { theme::bg(3) } else { theme::bg(5) },
+    );
+    p.rect_stroke(
+        thumb,
+        8.0,
+        Stroke::new(1.5, if hovered { theme::main() } else { theme::bg(1) }),
+        StrokeKind::Inside,
+    );
+    p.text(
+        thumb.center(),
+        Align2::CENTER_CENTER,
+        "+",
+        FontId::proportional(26.0),
+        theme::main_light(),
+    );
+    p.text(
+        pos2(rect.left() + 2.0, thumb.bottom() + 4.0),
+        Align2::LEFT_TOP,
+        "Import",
+        FontId::proportional(12.0),
+        Color32::from_gray(225),
+    );
+    p.text(
+        pos2(rect.left() + 2.0, thumb.bottom() + 21.0),
+        Align2::LEFT_TOP,
+        "Video, audio, images",
+        FontId::proportional(11.0),
+        Color32::from_gray(130),
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Import files")
 }
 
 fn sub_title(ui: &mut egui::Ui, title: &str) {
