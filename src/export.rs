@@ -713,61 +713,35 @@ fn run(
     let passes = s.passes();
 
     for (n, &pass) in passes.iter().enumerate() {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("cancelled".into());
-        }
-        let args = build_args(job, s, video_kbps, output, pass, &passlog);
-        #[cfg(test)]
-        {
-            *LAST_ARGS.lock().unwrap() = args.join(" ");
-        }
-        let mut child = command(&ffmpeg_path())
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Could not start FFmpeg: {e}"))?;
-        let stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        *child_slot.lock().unwrap() = Some(child);
-
-        let err_thread = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
-            s
-        });
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some(us) = line
-                .strip_prefix("out_time_us=")
-                .and_then(|v| v.parse::<f64>().ok())
-            {
-                let within = (us / 1e6 / duration).clamp(0.0, 1.0);
-                let fraction = (n as f64 + within) / passes.len() as f64;
-                let _ = tx.send(Progress::Running {
-                    fraction,
-                    pass: pass.max(1),
-                });
-                repaint.request_repaint();
+        // FFmpeg very occasionally stops making progress (seen on Windows
+        // with layered graphs). A stalled pass is killed and run once more.
+        let mut attempt = 0;
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("cancelled".into());
             }
-        }
-        let status = child_slot.lock().unwrap().take().map(|mut c| c.wait());
-        let stderr = err_thread.join().unwrap_or_default();
-        match status {
-            Some(Ok(st)) if st.success() => {}
-            _ if cancel.load(Ordering::SeqCst) => return Err("cancelled".into()),
-            _ => {
-                let msg = stderr
-                    .lines()
-                    .rev()
-                    .take(6)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev();
-                return Err(format!(
-                    "FFmpeg failed:\n{}",
-                    msg.collect::<Vec<_>>().join("\n")
-                ));
+            match run_pass(
+                job,
+                s,
+                video_kbps,
+                output,
+                pass,
+                &passlog,
+                n,
+                passes.len(),
+                tx,
+                repaint,
+                cancel,
+                child_slot,
+            )? {
+                PassEnd::Done => break,
+                PassEnd::Stalled if attempt == 0 => attempt += 1,
+                PassEnd::Stalled => {
+                    return Err(
+                        "FFmpeg stopped making progress. Try again, or pick another encoder."
+                            .into(),
+                    )
+                }
             }
         }
     }
@@ -782,6 +756,105 @@ fn run(
         let _ = std::fs::remove_file(format!("{}{ext}", passlog.display()));
     }
     Ok(())
+}
+
+enum PassEnd {
+    Done,
+    Stalled,
+}
+
+/// Seconds without output progress before a pass counts as stuck. GIFs build
+/// their palette first and show no progress until then, so they're exempt.
+const STALL_SECONDS: u64 = 90;
+
+#[allow(clippy::too_many_arguments)]
+fn run_pass(
+    job: &Job,
+    s: &Settings,
+    video_kbps: u32,
+    output: &Path,
+    pass: u8,
+    passlog: &Path,
+    n: usize,
+    pass_count: usize,
+    tx: &Sender<Progress>,
+    repaint: &egui::Context,
+    cancel: &AtomicBool,
+    child_slot: &Mutex<Option<Child>>,
+) -> Result<PassEnd, String> {
+    let duration = job.timeline.duration();
+    let args = build_args(job, s, video_kbps, output, pass, passlog);
+    #[cfg(test)]
+    {
+        *LAST_ARGS.lock().unwrap() = args.join(" ");
+    }
+    let mut child = command(&ffmpeg_path())
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start FFmpeg: {e}"))?;
+    let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    *child_slot.lock().unwrap() = Some(child);
+
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
+        s
+    });
+    let last_move = Mutex::new(std::time::Instant::now());
+    let finished = AtomicBool::new(false);
+    let stalled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        if s.format == Format::Mp4 {
+            scope.spawn(|| {
+                while !finished.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if last_move.lock().unwrap().elapsed().as_secs() >= STALL_SECONDS {
+                        stalled.store(true, Ordering::SeqCst);
+                        if let Some(c) = child_slot.lock().unwrap().as_mut() {
+                            let _ = c.kill();
+                        }
+                        return;
+                    }
+                }
+            });
+        }
+        let mut last_us = -1.0;
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(us) = line
+                .strip_prefix("out_time_us=")
+                .and_then(|v| v.parse::<f64>().ok())
+            {
+                if us > last_us {
+                    last_us = us;
+                    *last_move.lock().unwrap() = std::time::Instant::now();
+                }
+                let within = (us / 1e6 / duration).clamp(0.0, 1.0);
+                let fraction = (n as f64 + within) / pass_count as f64;
+                let _ = tx.send(Progress::Running {
+                    fraction,
+                    pass: pass.max(1),
+                });
+                repaint.request_repaint();
+            }
+        }
+        finished.store(true, Ordering::SeqCst);
+    });
+    let status = child_slot.lock().unwrap().take().map(|mut c| c.wait());
+    let stderr = err_thread.join().unwrap_or_default();
+    match status {
+        Some(Ok(st)) if st.success() => Ok(PassEnd::Done),
+        _ if cancel.load(Ordering::SeqCst) => Err("cancelled".into()),
+        _ if stalled.load(Ordering::SeqCst) => Ok(PassEnd::Stalled),
+        _ => {
+            let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            Err(format!("FFmpeg failed:\n{}", tail.join("\n")))
+        }
+    }
 }
 
 #[cfg(test)]
