@@ -10,6 +10,7 @@ use egui::{
 };
 
 use crate::app::CutlineApp;
+use crate::model::{ClipRef, Timeline, TrackKind};
 use crate::probe::{self, MediaInfo};
 use crate::theme;
 
@@ -140,10 +141,43 @@ impl CutlineApp {
                     .size(11.0)
                     .weak(),
             );
+            ui.add_space(10.0);
+            #[derive(Clone, Copy)]
+            enum Pick {
+                New,
+                Open,
+                Save,
+                SaveAs,
+            }
+            let mut pick = None;
+            theme::menu_button(ui, "Project ▾", |ui| {
+                let items = [
+                    (Pick::New, "New project", ""),
+                    (Pick::Open, "Open…", "Ctrl+O"),
+                    (Pick::Save, "Save", "Ctrl+S"),
+                    (Pick::SaveAs, "Save as…", "Ctrl+Shift+S"),
+                ];
+                for (p, label, keys) in items {
+                    if ui
+                        .add(egui::Button::new(label).shortcut_text(keys))
+                        .clicked()
+                    {
+                        pick = Some(p);
+                    }
+                }
+                pick.is_some()
+            });
+            match pick {
+                Some(Pick::New) => self.new_project(),
+                Some(Pick::Open) => self.open_project_dialog(ui.ctx()),
+                Some(Pick::Save) => self.save(false),
+                Some(Pick::SaveAs) => self.save(true),
+                None => {}
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let has_clips = !self.track.clips.is_empty();
-                if primary_button(ui, "⬆  Export", has_clips)
+                let has_clips = !self.timeline.is_empty();
+                if primary_button(ui, "Export", has_clips)
                     .on_hover_text("Ctrl+E")
                     .clicked()
                 {
@@ -166,12 +200,13 @@ impl CutlineApp {
                 ui.with_layout(
                     Layout::centered_and_justified(egui::Direction::LeftToRight),
                     |ui| {
-                        let dur = self.track.duration();
-                        let text = if has_clips {
-                            format!("Untitled project  ·  {}", probe::format_duration(dur))
-                        } else {
-                            "Untitled project".into()
-                        };
+                        let mut text = self.project_title();
+                        if has_clips {
+                            text += &format!(
+                                "  ·  {}",
+                                probe::format_duration(self.timeline.duration())
+                            );
+                        }
                         ui.label(
                             RichText::new(text)
                                 .size(13.0)
@@ -319,7 +354,8 @@ impl CutlineApp {
     /// One media tile. Returns true when the user asks to add it to the timeline.
     fn media_tile(&self, ui: &mut egui::Ui, m: &Arc<MediaInfo>, w: f32) -> bool {
         let thumb_h = w * 9.0 / 16.0;
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, thumb_h + 38.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, thumb_h + 38.0), Sense::click_and_drag());
+        crate::timeline::set_drag_payload(&resp, m);
         let thumb = Rect::from_min_size(rect.min, vec2(w, thumb_h));
         let p = ui.painter();
         p.rect_filled(thumb, 8.0, theme::bg(5));
@@ -427,7 +463,7 @@ impl CutlineApp {
             Color32::from_gray(130),
         );
         resp.on_hover_text(format!(
-            "{}\nDouble-click or + to add to the timeline",
+            "{}\nDouble-click or + to add at the end, or drag onto the timeline",
             m.path.display()
         ));
         add
@@ -437,24 +473,20 @@ impl CutlineApp {
         self.upload_preview_frame(ui.ctx());
         let controls_h = 56.0;
         let avail = ui.available_size() - vec2(0.0, controls_h);
-        let (cw, ch) = self
-            .canvas
-            .map_or((16.0, 9.0), |c| (c.width as f32, c.height as f32));
-        let scale = (avail.x / cw).min(avail.y / ch).max(0.01);
-        let canvas_size = vec2(cw * scale, ch * scale);
+        let canvas = self.canvas.map_or((1920, 1080), |c| c.size());
+        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+        let scale = (avail.x / cw).min(avail.y / ch).max(0.001);
         let area = Rect::from_min_size(ui.cursor().min, avail);
-        let rect = Rect::from_center_size(area.center(), canvas_size);
-        ui.allocate_rect(area, Sense::hover());
+        let rect = Rect::from_center_size(area.center(), vec2(cw * scale, ch * scale));
+        let resp = ui.allocate_rect(area, Sense::click_and_drag());
         let p = ui.painter();
-        p.rect_filled(rect, 6.0, Color32::BLACK);
+        let [r, g, b] = self.background;
+        p.rect_filled(rect, 6.0, Color32::from_rgb(r, g, b));
         match &self.texture {
             Some(tex) => {
-                let ts = tex.resolution_vec2();
-                let s = (rect.width() / ts.x).min(rect.height() / ts.y);
-                let img = Rect::from_center_size(rect.center(), ts * s);
                 p.image(
                     tex.id(),
-                    img,
+                    rect,
                     Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
@@ -469,6 +501,9 @@ impl CutlineApp {
                 );
             }
         }
+        if !self.timeline.is_empty() {
+            self.preview_edit(ui, &resp, rect, scale, canvas);
+        }
 
         // Player bar.
         ui.add_space(8.0);
@@ -477,6 +512,7 @@ impl CutlineApp {
             .0;
         let fps = self.fps();
         let t = self.player.time();
+        let duration = self.timeline.duration();
         let p = ui.painter();
         p.text(
             bar.left_center(),
@@ -488,7 +524,7 @@ impl CutlineApp {
         p.text(
             bar.left_center() + vec2(112.0, 0.0),
             Align2::LEFT_CENTER,
-            format!("/ {}", timecode(self.track.duration(), fps)),
+            format!("/ {}", timecode(duration, fps)),
             FontId::monospace(12.0),
             Color32::from_gray(120),
         );
@@ -496,7 +532,13 @@ impl CutlineApp {
             p.text(
                 bar.right_center(),
                 Align2::RIGHT_CENTER,
-                format!("{}×{} · {:.0} fps", c.width, c.height, c.fps),
+                format!(
+                    "{} · {}×{} · {:.0} fps",
+                    crate::project::aspect_label(c.size()),
+                    c.width,
+                    c.height,
+                    c.fps
+                ),
                 FontId::proportional(12.0),
                 Color32::from_gray(120),
             );
@@ -531,7 +573,7 @@ impl CutlineApp {
                     seek = Some(t + 1.0 / fps);
                 }
                 if round_button(ui, "⏭", 32.0, false, "Go to end (End)").clicked() {
-                    seek = Some(self.track.duration());
+                    seek = Some(duration);
                 }
             },
         );
@@ -540,88 +582,176 @@ impl CutlineApp {
         }
     }
 
-    pub(crate) fn inspector(&mut self, ui: &mut egui::Ui) {
-        let selected = self
+    /// Click a layer in the preview to select it, drag to move it, scroll
+    /// over it to resize. Moving snaps to the canvas centre lines.
+    fn preview_edit(
+        &mut self,
+        ui: &mut egui::Ui,
+        resp: &egui::Response,
+        rect: Rect,
+        scale: f32,
+        canvas: (u32, u32),
+    ) {
+        let t = self.player.time();
+        let to_screen = |r: [f32; 4]| {
+            Rect::from_min_size(
+                rect.min + vec2(r[0], r[1]) * scale,
+                vec2(r[2], r[3]) * scale,
+            )
+        };
+        let layers: Vec<(u64, Rect)> = self
             .timeline
+            .video_layers_at(t)
+            .iter()
+            .filter_map(|c| {
+                let v = c.media.video.as_ref()?;
+                let pl = c.transform.placement((v.width, v.height), canvas);
+                Some((c.id, to_screen(pl.visible)))
+            })
+            .collect();
+        let selected_rect = self
+            .view
             .selected
-            .and_then(|i| self.track.clips.get(i).cloned());
+            .and_then(|id| layers.iter().find(|(i, _)| *i == id))
+            .map(|(_, r)| *r);
+
+        if resp.clicked() || resp.drag_started() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                // Keep the current selection when pressing inside it, so a
+                // layer under another one can still be dragged.
+                if !selected_rect.is_some_and(|r| r.contains(pos)) {
+                    self.view.selected = layers
+                        .iter()
+                        .rev()
+                        .find(|(_, r)| r.contains(pos))
+                        .map(|(id, _)| *id);
+                }
+            }
+        }
+        let Some(r) = self
+            .selected()
+            .filter(|r| r.kind == TrackKind::Video && !self.locked_track(*r))
+        else {
+            return;
+        };
+        let Some(sel_rect) = self
+            .view
+            .selected
+            .and_then(|id| layers.iter().find(|(i, _)| *i == id))
+            .map(|(_, r)| *r)
+        else {
+            return;
+        };
+        let before = self.timeline.clone();
+        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+        let raw_id = resp.id.with("drag_raw");
+        if resp.drag_started() {
+            if let Some(c) = self.timeline.get(r) {
+                ui.data_mut(|d| d.insert_temp(raw_id, (c.transform.x, c.transform.y)));
+            }
+        }
+        let mut guides = (false, false);
+        if resp.dragged() {
+            let d = resp.drag_delta() / scale;
+            let (mut x, mut y): (f32, f32) = ui.data(|dd| dd.get_temp(raw_id)).unwrap_or_default();
+            x += d.x / cw;
+            y += d.y / ch;
+            ui.data_mut(|dd| dd.insert_temp(raw_id, (x, y)));
+            // Snap to the centre lines within 6 screen pixels.
+            let snap_x = 6.0 / (scale * cw);
+            let snap_y = 6.0 / (scale * ch);
+            if x.abs() < snap_x {
+                x = 0.0;
+                guides.0 = true;
+            }
+            if y.abs() < snap_y {
+                y = 0.0;
+                guides.1 = true;
+            }
+            if let Some(c) = self.timeline.get_mut(r) {
+                c.transform.x = x;
+                c.transform.y = y;
+            }
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            let (scroll, pointer) = ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.hover_pos()));
+            if pointer.is_some_and(|p| sel_rect.contains(p)) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                if scroll != 0.0 {
+                    if let Some(c) = self.timeline.get_mut(r) {
+                        c.transform.scale =
+                            (c.transform.scale * (1.0 + scroll * 0.0015)).clamp(0.05, 10.0);
+                    }
+                }
+            }
+        }
+        self.track_edit(before);
+
+        let p = ui.painter().with_clip_rect(rect.expand(4.0));
+        let guide = Stroke::new(1.0, theme::accent().gamma_multiply(0.8));
+        if guides.0 {
+            p.vline(rect.center().x, rect.y_range(), guide);
+        }
+        if guides.1 {
+            p.hline(rect.x_range(), rect.center().y, guide);
+        }
+        p.rect_stroke(
+            sel_rect,
+            0.0,
+            Stroke::new(1.5, theme::accent()),
+            StrokeKind::Outside,
+        );
+        for c in [
+            sel_rect.left_top(),
+            sel_rect.right_top(),
+            sel_rect.left_bottom(),
+            sel_rect.right_bottom(),
+        ] {
+            p.circle_filled(c, 4.0, theme::accent());
+        }
+    }
+
+    pub(crate) fn inspector(&mut self, ui: &mut egui::Ui) {
+        let before = self.timeline.clone();
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
-                match selected {
-                    Some(clip) => {
-                        section_title(ui, "Clip");
-                        ui.add_space(8.0);
-                        if let Some(tex) =
-                            self.thumbs.get(clip.path()).and_then(|s| s.at(clip.src_in))
-                        {
-                            let w = ui.available_width();
-                            let ts = tex.resolution_vec2();
-                            ui.add(
-                                egui::Image::new((tex.id(), vec2(w, w * ts.y / ts.x)))
-                                    .corner_radius(8),
+                if !self.missing.is_empty() {
+                    egui::Frame::new()
+                        .fill(theme::danger().gamma_multiply(0.18))
+                        .corner_radius(8)
+                        .inner_margin(8)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} media file{} missing",
+                                    self.missing.len(),
+                                    if self.missing.len() == 1 {
+                                        " is"
+                                    } else {
+                                        "s are"
+                                    }
+                                ))
+                                .strong(),
                             );
-                            ui.add_space(8.0);
-                        }
-                        ui.label(RichText::new(clip.media.file_name()).strong());
-                        ui.add_space(6.0);
-                        let m = &clip.media;
-                        let mut rows = vec![
-                            ("Duration", probe::format_duration(clip.duration())),
-                            ("In", probe::format_duration(clip.src_in)),
-                            ("Out", probe::format_duration(clip.src_out)),
-                        ];
-                        if let Some(v) = &m.video {
-                            rows.push(("Size", format!("{}×{}", v.width, v.height)));
-                            if !m.is_image() {
-                                rows.push((
-                                    "Frame rate",
-                                    format!(
-                                        "{:.2} fps{}",
-                                        v.fps,
-                                        if v.variable_frame_rate { " (VFR)" } else { "" }
-                                    ),
-                                ));
-                                rows.push(("Video", v.codec.to_uppercase()));
+                            for m in self.missing.iter().take(4) {
+                                ui.label(
+                                    RichText::new(
+                                        m.file_name().unwrap_or_default().to_string_lossy(),
+                                    )
+                                    .size(11.0)
+                                    .weak(),
+                                );
                             }
-                        }
-                        if let Some(a) = &m.audio {
-                            rows.push((
-                                "Audio",
-                                format!(
-                                    "{} · {} Hz · {}ch",
-                                    a.codec.to_uppercase(),
-                                    a.sample_rate,
-                                    a.channels
-                                ),
-                            ));
-                        }
-                        if let Some(b) = m.bitrate_kbps {
-                            rows.push(("Bitrate", format!("{:.1} Mbps", b as f64 / 1000.0)));
-                        }
-                        rows.push(("Format", m.format_label()));
-                        info_grid(ui, "clip_info", &rows);
-                    }
-                    None => {
-                        section_title(ui, "Project");
-                        ui.add_space(8.0);
-                        let rows = match self.canvas {
-                            Some(c) => vec![
-                                ("Canvas", format!("{}×{}", c.width, c.height)),
-                                ("Frame rate", format!("{:.2} fps", c.fps)),
-                                ("Duration", probe::format_duration(self.track.duration())),
-                                ("Clips", self.track.clips.len().to_string()),
-                            ],
-                            None => vec![("Canvas", "Set by the first clip".into())],
-                        };
-                        info_grid(ui, "project_info", &rows);
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("Select a clip on the timeline to see its details.")
-                                .size(12.0)
-                                .weak(),
-                        );
-                    }
+                            if ui.button("Locate folder…").clicked() {
+                                self.relink_missing();
+                            }
+                        });
+                    ui.add_space(10.0);
+                }
+                match self.selected() {
+                    Some(r) => self.clip_inspector(ui, r),
+                    None => self.project_inspector(ui),
                 }
                 ui.add_space(16.0);
                 section_title(ui, "Shortcuts");
@@ -630,10 +760,12 @@ impl CutlineApp {
                     ("Space", "Play / pause"),
                     ("S", "Split at playhead"),
                     ("Del", "Delete clip"),
+                    ("Ctrl D", "Detach audio"),
                     ("← →", "Step one frame"),
                     ("Shift ← →", "Step one second"),
                     ("J  L", "Back 5 s / play"),
                     ("Ctrl Z / Y", "Undo / redo"),
+                    ("Ctrl S / O", "Save / open project"),
                     ("Ctrl E", "Export"),
                     ("Ctrl wheel", "Zoom timeline"),
                 ] {
@@ -659,16 +791,355 @@ impl CutlineApp {
                         .color(Color32::from_gray(100)),
                 );
             });
+        self.track_edit(before);
+    }
+
+    fn clip_inspector(&mut self, ui: &mut egui::Ui, r: ClipRef) {
+        let Some(original) = self.timeline.get(r).cloned() else {
+            return;
+        };
+        let mut clip = original.clone();
+        let locked = self.locked_track(r);
+        let canvas = self.canvas.map_or((1920, 1080), |c| c.size());
+        let mut detach = false;
+
+        ui.horizontal(|ui| {
+            section_title(ui, "Clip");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("✕").on_hover_text("Deselect").clicked() {
+                    self.view.selected = None;
+                }
+            });
+        });
+        ui.add_space(8.0);
+        if let Some(tex) = self.thumbs.get(clip.path()).and_then(|s| s.at(clip.src_in)) {
+            let w = ui.available_width();
+            let ts = tex.resolution_vec2();
+            ui.add(egui::Image::new((tex.id(), vec2(w, w * ts.y / ts.x))).corner_radius(8));
+            ui.add_space(8.0);
+        }
+        ui.label(RichText::new(clip.media.file_name()).strong());
+        ui.label(
+            RichText::new(format!(
+                "{} · {}",
+                probe::format_duration(clip.duration()),
+                match (r.kind, Timeline::is_main(r.kind, r.track)) {
+                    (_, true) => "main track".to_string(),
+                    (TrackKind::Video, _) => format!("overlay {}", r.track),
+                    (TrackKind::Audio, _) => format!("audio {}", r.track + 1),
+                }
+            ))
+            .size(12.0)
+            .weak(),
+        );
+        if locked {
+            ui.colored_label(theme::accent(), "🔒 This track is locked.");
+        }
+        ui.add_space(10.0);
+
+        ui.add_enabled_ui(!locked, |ui| {
+            let src = clip.media.video.as_ref().map(|v| (v.width, v.height));
+            if let (TrackKind::Video, Some(src)) = (r.kind, src) {
+                sub_title(ui, "Transform");
+                let tr = &mut clip.transform;
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Fit")
+                        .on_hover_text("Whole clip inside the canvas")
+                        .clicked()
+                    {
+                        tr.scale = 1.0;
+                        tr.x = 0.0;
+                        tr.y = 0.0;
+                    }
+                    if ui
+                        .button("Fill")
+                        .on_hover_text("Cover the whole canvas")
+                        .clicked()
+                    {
+                        tr.scale = tr.fill_scale(src, canvas);
+                        tr.x = 0.0;
+                        tr.y = 0.0;
+                    }
+                    if ui.button("Reset").clicked() {
+                        *tr = Default::default();
+                    }
+                });
+                ui.add_space(4.0);
+                egui::Grid::new("transform")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+                        field_label(ui, "Position");
+                        ui.horizontal(|ui| {
+                            let mut x = tr.x * cw;
+                            let mut y = tr.y * ch;
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut x)
+                                        .speed(2.0)
+                                        .prefix("X ")
+                                        .max_decimals(0),
+                                )
+                                .changed()
+                            {
+                                tr.x = x / cw;
+                            }
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut y)
+                                        .speed(2.0)
+                                        .prefix("Y ")
+                                        .max_decimals(0),
+                                )
+                                .changed()
+                            {
+                                tr.y = y / ch;
+                            }
+                        });
+                        ui.end_row();
+                        field_label(ui, "Scale");
+                        percent_slider(ui, &mut tr.scale, 0.05..=4.0);
+                        ui.end_row();
+                        field_label(ui, "Opacity");
+                        percent_slider(ui, &mut tr.opacity, 0.0..=1.0);
+                        ui.end_row();
+                        field_label(ui, "Flip");
+                        ui.horizontal(|ui| {
+                            ui.add(theme::toggle(&mut tr.flip_h, "H"));
+                            ui.add(theme::toggle(&mut tr.flip_v, "V"));
+                        });
+                        ui.end_row();
+                    });
+                ui.add_space(10.0);
+                sub_title(ui, "Crop");
+                egui::Grid::new("crop")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        for (i, name) in ["Left", "Top", "Right", "Bottom"].iter().enumerate() {
+                            field_label(ui, name);
+                            // Opposite sides together leave at least 5% visible.
+                            let other = tr.crop[(i + 2) % 4];
+                            let max = (0.95 - other).max(0.0);
+                            percent_slider(ui, &mut tr.crop[i], 0.0..=max);
+                            ui.end_row();
+                        }
+                    });
+                if tr.crop != [0.0; 4] && ui.small_button("Clear crop").clicked() {
+                    tr.crop = [0.0; 4];
+                }
+                ui.add_space(10.0);
+            }
+
+            if clip.media.audio.is_some() {
+                sub_title(ui, "Audio");
+                let dur = clip.duration();
+                egui::Grid::new("audio")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        field_label(ui, "Volume");
+                        percent_slider(ui, &mut clip.volume, 0.0..=2.0);
+                        ui.end_row();
+                        field_label(ui, "Fade in");
+                        ui.add(
+                            egui::DragValue::new(&mut clip.fade_in)
+                                .range(0.0..=(dur - clip.fade_out).max(0.0))
+                                .speed(0.05)
+                                .max_decimals(2)
+                                .suffix(" s"),
+                        );
+                        ui.end_row();
+                        field_label(ui, "Fade out");
+                        ui.add(
+                            egui::DragValue::new(&mut clip.fade_out)
+                                .range(0.0..=(dur - clip.fade_in).max(0.0))
+                                .speed(0.05)
+                                .max_decimals(2)
+                                .suffix(" s"),
+                        );
+                        ui.end_row();
+                        if r.kind == TrackKind::Video {
+                            field_label(ui, "Mute");
+                            ui.add(theme::toggle(&mut clip.audio_muted, ""));
+                            ui.end_row();
+                        }
+                    });
+                if r.kind == TrackKind::Video
+                    && !clip.audio_muted
+                    && ui
+                        .button("Detach audio")
+                        .on_hover_text("Move the sound to its own audio track (Ctrl+D)")
+                        .clicked()
+                {
+                    detach = true;
+                }
+                ui.add_space(10.0);
+            }
+        });
+
+        if clip != original {
+            if let Some(c) = self.timeline.get_mut(r) {
+                *c = clip.clone();
+            }
+        }
+        if detach {
+            self.detach_audio(r);
+        }
+
+        egui::CollapsingHeader::new(RichText::new("File details").size(13.0))
+            .default_open(false)
+            .show(ui, |ui| {
+                let m = &clip.media;
+                let mut rows = vec![
+                    ("In", probe::format_duration(clip.src_in)),
+                    ("Out", probe::format_duration(clip.src_out)),
+                ];
+                if let Some(v) = &m.video {
+                    rows.push(("Size", format!("{}×{}", v.width, v.height)));
+                    if !m.is_image() {
+                        rows.push((
+                            "Frame rate",
+                            format!(
+                                "{:.2} fps{}",
+                                v.fps,
+                                if v.variable_frame_rate { " (VFR)" } else { "" }
+                            ),
+                        ));
+                        rows.push(("Video", v.codec.to_uppercase()));
+                    }
+                }
+                if let Some(a) = &m.audio {
+                    rows.push((
+                        "Audio",
+                        format!(
+                            "{} · {} Hz · {}ch",
+                            a.codec.to_uppercase(),
+                            a.sample_rate,
+                            a.channels
+                        ),
+                    ));
+                }
+                if let Some(b) = m.bitrate_kbps {
+                    rows.push(("Bitrate", format!("{:.1} Mbps", b as f64 / 1000.0)));
+                }
+                rows.push(("Format", m.format_label()));
+                info_grid(ui, "clip_info", &rows);
+            });
+    }
+
+    fn project_inspector(&mut self, ui: &mut egui::Ui) {
+        section_title(ui, "Project");
+        ui.add_space(8.0);
+        let Some(mut canvas) = self.canvas else {
+            ui.label(
+                RichText::new("The canvas is set by the first video you add.")
+                    .size(12.0)
+                    .weak(),
+            );
+            return;
+        };
+        sub_title(ui, "Canvas");
+        // "Source" is the shape of the first video on the timeline.
+        let source = self
+            .timeline
+            .all_clips()
+            .find_map(|c| c.media.video.as_ref().map(|v| (v.width, v.height)));
+        let short = canvas.short_side();
+        let current = canvas.size();
+        let mut pick = None;
+        let mut lit = false;
+        let w = ((ui.available_width() - 2.0 * 6.0) / 3.0 - 4.0).floor();
+        for row in crate::project::ASPECTS.chunks(3) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (label, ratio) in row {
+                    let size = match ratio {
+                        Some(a) => crate::project::canvas_for_aspect(*a, short),
+                        None => source.map_or(current, |(sw, sh)| {
+                            let s = short as f64 / sw.min(sh).max(1) as f64;
+                            crate::project::canvas_for_aspect(
+                                ((sw as f64 * s) as u32, (sh as f64 * s) as u32),
+                                short,
+                            )
+                        }),
+                    };
+                    // Light only the first chip that matches the canvas.
+                    let on = !lit && size == current;
+                    lit |= on;
+                    if aspect_chip(ui, label, on, w).clicked() {
+                        pick = Some(size);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if let Some((w, h)) = pick {
+            canvas.width = w;
+            canvas.height = h;
+        }
+        egui::Grid::new("canvas")
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                field_label(ui, "Size");
+                ui.label(format!("{}×{}", canvas.width, canvas.height));
+                ui.end_row();
+                field_label(ui, "Frame rate");
+                egui::ComboBox::from_id_salt("canvas_fps")
+                    .selected_text(
+                        format!("{:.2}", canvas.fps)
+                            .trim_end_matches(".00")
+                            .to_string(),
+                    )
+                    .show_ui(ui, |ui| {
+                        for f in [23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0] {
+                            let label = format!("{f:.3}")
+                                .trim_end_matches('0')
+                                .trim_end_matches('.')
+                                .to_string();
+                            ui.selectable_value(&mut canvas.fps, f, label);
+                        }
+                    });
+                ui.end_row();
+                field_label(ui, "Background");
+                ui.color_edit_button_srgb(&mut self.background);
+                ui.end_row();
+            });
+        if Some(canvas) != self.canvas {
+            self.canvas = Some(canvas);
+        }
+        ui.add_space(10.0);
+        let tracks = self.timeline.video.len() + self.timeline.audio.len();
+        info_grid(
+            ui,
+            "project_info",
+            &[
+                ("Duration", probe::format_duration(self.timeline.duration())),
+                ("Clips", self.timeline.clip_count().to_string()),
+                ("Tracks", tracks.to_string()),
+            ],
+        );
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Select a clip to move, crop or resize it.")
+                .size(12.0)
+                .weak(),
+        );
     }
 
     pub(crate) fn timeline_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if ui.button("↶").on_hover_text("Undo (Ctrl+Z)").clicked() {
-                self.history.undo(&mut self.track);
+                self.commit_edit();
+                self.history.undo(&mut self.timeline);
             }
             if ui.button("↷").on_hover_text("Redo (Ctrl+Y)").clicked() {
-                self.history.redo(&mut self.track);
+                self.commit_edit();
+                self.history.redo(&mut self.timeline);
             }
             ui.separator();
             if ui
@@ -688,10 +1159,10 @@ impl CutlineApp {
                     .clicked()
                 {
                     let width = ui.ctx().content_rect().width() - 60.0;
-                    self.timeline.fit(self.track.duration(), width);
+                    self.view.fit(self.timeline.duration(), width);
                 }
                 ui.add(
-                    egui::Slider::new(&mut self.timeline.zoom, 0.5..=600.0)
+                    egui::Slider::new(&mut self.view.zoom, 0.5..=600.0)
                         .logarithmic(true)
                         .show_value(false)
                         .trailing_fill(true),
@@ -704,19 +1175,19 @@ impl CutlineApp {
         let fps = self.fps();
         let playing = self.player.clock.playing();
         let t = self.player.time();
-        let out = self.timeline.show(
+        for c in self.timeline.all_clips() {
+            self.thumbs.request(&c.media);
+        }
+        let out = self.view.show(
             ui,
-            &mut self.track,
+            &mut self.timeline,
             &mut self.history,
             t,
             playing,
             fps,
             &self.thumbs,
         );
-        if let Some(seek) = out.seek {
-            self.player.set_track(&self.track);
-            self.player.seek(seek);
-        }
+        self.handle_timeline_output(out);
     }
 
     pub(crate) fn handle_drops(&mut self, ctx: &egui::Context) {
@@ -753,6 +1224,66 @@ impl CutlineApp {
             );
         }
     }
+}
+
+fn sub_title(ui: &mut egui::Ui, title: &str) {
+    ui.label(
+        RichText::new(title.to_uppercase())
+            .size(11.0)
+            .strong()
+            .color(theme::main_light()),
+    );
+    ui.add_space(4.0);
+}
+
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        RichText::new(text)
+            .size(12.0)
+            .color(Color32::from_gray(150)),
+    );
+}
+
+/// Slider for a 0–1 style value, shown in percent.
+fn percent_slider(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
+    let mut pct = *value * 100.0;
+    let (lo, hi) = (*range.start() * 100.0, *range.end() * 100.0);
+    if ui
+        .add(
+            egui::Slider::new(&mut pct, lo..=hi)
+                .suffix("%")
+                .max_decimals(0)
+                .trailing_fill(true),
+        )
+        .changed()
+    {
+        *value = pct / 100.0;
+    }
+}
+
+/// Selectable chip for a canvas shape.
+fn aspect_chip(ui: &mut egui::Ui, label: &str, on: bool, w: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    let fill = if on {
+        theme::main()
+    } else if resp.hovered() {
+        theme::bg(2)
+    } else {
+        theme::bg(3)
+    };
+    ui.painter().rect_filled(rect, 7.0, fill);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.0),
+        if on {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(200)
+        },
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn info_grid(ui: &mut egui::Ui, id: &str, rows: &[(&str, String)]) {

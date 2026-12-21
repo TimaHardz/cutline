@@ -1,19 +1,21 @@
-//! Real-time preview: a video thread and an audio thread follow one shared
-//! clock, so decoding never blocks the UI.
+//! Real-time preview. A video thread composites every visible layer and an
+//! audio thread mixes every audible clip, both following one shared clock,
+//! so decoding never blocks the UI.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::decode::{AudioReader, RgbaFrame, VideoReader};
-use crate::model::Track;
+use crate::model::{Clip, Timeline};
 
-/// Largest preview frame. Scaling 1440p down to this keeps conversion cheap.
+/// Largest preview canvas. Layers are scaled straight to their size on it.
 const PREVIEW_MAX: (u32, u32) = (1280, 720);
-/// How far ahead the audio thread decodes.
-const AUDIO_AHEAD_S: f64 = 0.25;
+/// How far ahead the audio thread mixes.
+const AUDIO_AHEAD_S: f64 = 0.2;
+const AUDIO_BLOCK: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct ClockState {
@@ -58,8 +60,26 @@ impl Clock {
     }
 }
 
+/// What the preview needs to know about the project.
+#[derive(Clone, PartialEq)]
+pub struct Scene {
+    pub timeline: Timeline,
+    pub canvas: (u32, u32),
+    pub background: [u8; 3],
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            timeline: Timeline::default(),
+            canvas: (1920, 1080),
+            background: [0, 0, 0],
+        }
+    }
+}
+
 enum Cmd {
-    Track(Arc<Track>),
+    Scene(Arc<Scene>),
     /// Something about playback changed: re-read the clock.
     Wake,
 }
@@ -72,9 +92,9 @@ pub struct Player {
     pub clock: Clock,
     video_tx: Sender<Cmd>,
     audio_tx: Sender<Cmd>,
-    track: Arc<Track>,
+    scene: Arc<Scene>,
     pub frame: Arc<Mutex<Option<Frame>>>,
-    /// Bumped on every seek/play/pause so the audio thread drops stale samples.
+    /// Bumped on every seek/play/pause/edit so the audio thread re-syncs.
     generation: Arc<AtomicU64>,
 }
 
@@ -103,24 +123,24 @@ impl Player {
             clock,
             video_tx,
             audio_tx,
-            track: Arc::new(Track::default()),
+            scene: Arc::new(Scene::default()),
             frame,
             generation,
         }
     }
 
-    pub fn set_track(&mut self, track: &Track) {
-        if *self.track == *track {
+    pub fn set_scene(&mut self, scene: Scene) {
+        if *self.scene == scene {
             return;
         }
-        self.track = Arc::new(track.clone());
-        let end = self.track.duration();
+        self.scene = Arc::new(scene);
+        let end = self.scene.timeline.duration();
         if self.clock.now() > end {
             self.clock.set(end, false);
         }
         self.generation.fetch_add(1, Ordering::SeqCst);
-        let _ = self.video_tx.send(Cmd::Track(self.track.clone()));
-        let _ = self.audio_tx.send(Cmd::Track(self.track.clone()));
+        let _ = self.video_tx.send(Cmd::Scene(self.scene.clone()));
+        let _ = self.audio_tx.send(Cmd::Scene(self.scene.clone()));
     }
 
     fn wake(&self) {
@@ -130,7 +150,7 @@ impl Player {
     }
 
     pub fn seek(&self, t: f64) {
-        let t = t.clamp(0.0, self.track.duration());
+        let t = t.clamp(0.0, self.scene.timeline.duration());
         self.clock.set(t, self.clock.playing());
         self.wake();
     }
@@ -145,7 +165,7 @@ impl Player {
 
     pub fn play(&self) {
         let mut t = self.clock.now();
-        if t >= self.track.duration() - 0.01 {
+        if t >= self.scene.timeline.duration() - 0.01 {
             t = 0.0; // replay from the start
         }
         self.clock.set(t, true);
@@ -158,8 +178,25 @@ impl Player {
     }
 
     pub fn time(&self) -> f64 {
-        self.clock.now().min(self.track.duration())
+        self.clock.now().min(self.scene.timeline.duration())
     }
+}
+
+/// Size of the preview canvas for a project canvas.
+pub fn preview_size(canvas: (u32, u32)) -> (u32, u32) {
+    let s = (PREVIEW_MAX.0 as f32 / canvas.0.max(1) as f32)
+        .min(PREVIEW_MAX.1 as f32 / canvas.1.max(1) as f32)
+        .min(1.0);
+    (
+        ((canvas.0 as f32 * s) as u32).max(2),
+        ((canvas.1 as f32 * s) as u32).max(2),
+    )
+}
+
+struct Layer {
+    reader: VideoReader,
+    /// Last scaled frame: (frame time, width, height, image).
+    cached: Option<(f64, u32, u32, RgbaFrame)>,
 }
 
 fn video_thread(
@@ -168,115 +205,250 @@ fn video_thread(
     out: Arc<Mutex<Option<Frame>>>,
     repaint: egui::Context,
 ) {
-    let mut track = Arc::new(Track::default());
-    let mut reader: Option<VideoReader> = None;
-    let mut shown: Option<(usize, f64)> = None; // (clip index, frame time) last published
-    let mut dirty = true;
+    let mut scene = Arc::new(Scene::default());
+    let mut layers: HashMap<u64, Layer> = HashMap::new();
+    let mut shown_key: Option<Vec<(u64, u64)>> = None;
 
     loop {
         let playing = clock.playing();
-        let wait = if playing || dirty {
+        // Paused: sleep until something changes. Playing: keep rendering.
+        let wait = if playing {
             Duration::from_millis(2)
         } else {
             Duration::from_secs(3600)
         };
         match rx.recv_timeout(wait) {
-            Ok(Cmd::Track(t)) => {
-                track = t;
-                shown = None;
-                dirty = true;
+            Ok(Cmd::Scene(s)) => {
+                scene = s;
+                shown_key = None;
             }
-            Ok(Cmd::Wake) => dirty = true,
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Cmd::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         while let Ok(cmd) = rx.try_recv() {
-            if let Cmd::Track(t) = cmd {
-                track = t;
-                shown = None;
+            if let Cmd::Scene(s) = cmd {
+                scene = s;
+                shown_key = None;
             }
-            dirty = true;
         }
 
+        let end = scene.timeline.duration();
         let mut t = clock.now();
-        let end = track.duration();
         if playing && t >= end {
             clock.set(end, false);
             t = end;
             repaint.request_repaint();
         }
-        // Show the last frame when parked exactly at the end.
-        let Some(hit) = track.hit(t).or_else(|| track.hit((end - 0.001).max(0.0))) else {
-            *out.lock().unwrap() = None;
-            reader = None;
-            dirty = false;
-            repaint.request_repaint();
-            continue;
-        };
-        let clip = &track.clips[hit.index];
-        if clip.media.video.is_none() {
-            *out.lock().unwrap() = None;
-            dirty = false;
-            continue;
+        // Parked exactly at the end: show the last frame.
+        let t = if t >= end { (end - 0.001).max(0.0) } else { t };
+        let active: Vec<&Clip> = scene.timeline.video_layers_at(t);
+        layers.retain(|id, _| active.iter().any(|c| c.id == *id));
+
+        let canvas = preview_size(scene.canvas);
+        let mut key = Vec::with_capacity(active.len());
+        let mut ready = Vec::with_capacity(active.len());
+        for clip in &active {
+            let Some(v) = &clip.media.video else { continue };
+            let layer = match layers.entry(clip.id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    match VideoReader::open(clip.path(), PREVIEW_MAX, clip.media.is_image()) {
+                        Ok(reader) => e.insert(Layer {
+                            reader,
+                            cached: None,
+                        }),
+                        Err(_) => continue,
+                    }
+                }
+            };
+            if !layer.reader.goto(clip.src_at(t)) {
+                continue;
+            }
+            let ft = layer.reader.current_time().unwrap_or(0.0);
+            let place = clip.transform.placement((v.width, v.height), canvas);
+            let (fw, fh) = (
+                (place.full[2].round() as u32).max(2),
+                (place.full[3].round() as u32).max(2),
+            );
+            let stale =
+                !matches!(&layer.cached, Some((t0, w, h, _)) if *t0 == ft && *w == fw && *h == fh);
+            if stale {
+                // Very large zooms are drawn from a capped size to bound the cost.
+                let big = fw.max(fh);
+                let (sw, sh) = if big > 4096 {
+                    let k = 4096.0 / big as f32;
+                    (
+                        ((fw as f32 * k) as u32).max(2),
+                        ((fh as f32 * k) as u32).max(2),
+                    )
+                } else {
+                    (fw, fh)
+                };
+                match layer.reader.rgba_sized(sw, sh) {
+                    Some(img) => layer.cached = Some((ft, fw, fh, img)),
+                    None => continue,
+                }
+            }
+            key.push((
+                clip.id,
+                ft.to_bits() ^ ((fw as u64) << 40) ^ ((fh as u64) << 20),
+            ));
+            ready.push((clip.id, place));
         }
 
-        if reader.as_ref().is_none_or(|r| r.path != *clip.path()) {
-            reader = VideoReader::open(clip.path(), PREVIEW_MAX, clip.media.is_image()).ok();
-            shown = None;
-        }
-        let Some(r) = reader.as_mut() else { continue };
-        if !r.goto(hit.src_time) {
-            continue;
-        }
-        let frame_time = r.current_time().unwrap_or(0.0);
-        if shown != Some((hit.index, frame_time)) {
-            if let Some(image) = r.rgba() {
-                *out.lock().unwrap() = Some(Frame { image });
-                shown = Some((hit.index, frame_time));
-                repaint.request_repaint();
+        if shown_key.as_ref() != Some(&key) {
+            let mut canvas_px = vec![0u8; canvas.0 as usize * canvas.1 as usize * 4];
+            let [r, g, b] = scene.background;
+            for px in canvas_px.chunks_exact_mut(4) {
+                px.copy_from_slice(&[r, g, b, 255]);
             }
+            for (id, place) in &ready {
+                let clip = active.iter().find(|c| c.id == *id).unwrap();
+                if let Some((_, _, _, img)) = &layers[id].cached {
+                    blit(&mut canvas_px, canvas, img, place, &clip.transform);
+                }
+            }
+            *out.lock().unwrap() = Some(Frame {
+                image: RgbaFrame {
+                    width: canvas.0 as usize,
+                    height: canvas.1 as usize,
+                    pixels: canvas_px,
+                },
+            });
+            shown_key = Some(key);
+            repaint.request_repaint();
         }
-        dirty = false;
         if playing {
-            // Sleep until roughly the next frame is due.
-            let next = (1.0 / r.fps).min(0.05) * 0.5;
-            std::thread::sleep(Duration::from_secs_f64(next));
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+}
+
+/// Draws one layer onto the canvas: crop, flip and opacity.
+pub fn blit(
+    canvas: &mut [u8],
+    size: (u32, u32),
+    img: &RgbaFrame,
+    place: &crate::model::Placement,
+    tr: &crate::model::Transform,
+) {
+    let (cw, ch) = (size.0 as i64, size.1 as i64);
+    let [fx, fy, fw, fh] = place.full;
+    let [vx, vy, vw, vh] = place.visible;
+    let x0 = (vx.round() as i64).max(0);
+    let y0 = (vy.round() as i64).max(0);
+    let x1 = ((vx + vw).round() as i64).min(cw);
+    let y1 = ((vy + vh).round() as i64).min(ch);
+    if x0 >= x1 || y0 >= y1 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    // The image may be stored smaller than its on-canvas size (zoom cap).
+    let sx = img.width as f32 / fw;
+    let sy = img.height as f32 / fh;
+    let alpha = (tr.opacity.clamp(0.0, 1.0) * 256.0) as u32;
+    let (iw, ih) = (img.width as i64, img.height as i64);
+    for y in y0..y1 {
+        let mut iy = ((y as f32 + 0.5 - fy) * sy) as i64;
+        if tr.flip_v {
+            iy = ih - 1 - iy;
+        }
+        let iy = iy.clamp(0, ih - 1) as usize;
+        let src_row = &img.pixels[iy * img.width * 4..(iy + 1) * img.width * 4];
+        let dst_row = &mut canvas[(y * cw) as usize * 4..((y + 1) * cw) as usize * 4];
+        for x in x0..x1 {
+            let mut ix = ((x as f32 + 0.5 - fx) * sx) as i64;
+            if tr.flip_h {
+                ix = iw - 1 - ix;
+            }
+            let ix = ix.clamp(0, iw - 1) as usize * 4;
+            let d = x as usize * 4;
+            if alpha >= 256 {
+                dst_row[d..d + 3].copy_from_slice(&src_row[ix..ix + 3]);
+            } else {
+                for c in 0..3 {
+                    let s = src_row[ix + c] as u32;
+                    let o = dst_row[d + c] as u32;
+                    dst_row[d + c] = ((s * alpha + o * (256 - alpha)) >> 8) as u8;
+                }
+            }
         }
     }
 }
 
 type Ring = Arc<Mutex<VecDeque<f32>>>;
 
+/// One clip's decoder, kept open while it plays.
+struct Source {
+    reader: AudioReader,
+    /// Decoded stereo samples starting at source time `next`.
+    buf: VecDeque<f32>,
+    next: f64,
+}
+
+impl Source {
+    /// Takes `frames` stereo frames starting at source time `src_t`.
+    fn take(&mut self, src_t: f64, frames: usize, rate: u32) -> Vec<f32> {
+        if self.next.is_nan() || (src_t - self.next).abs() > 0.03 {
+            self.reader.seek(src_t);
+            self.buf.clear();
+            // Decode until the chunk covering src_t, dropping earlier samples.
+            while let Some((t0, samples)) = self.reader.next_chunk() {
+                let len = samples.len() / 2;
+                if t0 + len as f64 / rate as f64 <= src_t {
+                    continue;
+                }
+                if t0 > src_t {
+                    let pad = ((t0 - src_t) * rate as f64) as usize;
+                    self.buf.extend(std::iter::repeat_n(0.0, pad * 2));
+                }
+                let skip = (((src_t - t0) * rate as f64).max(0.0) as usize).min(len);
+                self.buf.extend(&samples[skip * 2..]);
+                break;
+            }
+        }
+        while self.buf.len() < frames * 2 {
+            match self.reader.next_chunk() {
+                Some((_, s)) => self.buf.extend(s),
+                None => {
+                    let missing = frames * 2 - self.buf.len();
+                    self.buf.extend(std::iter::repeat_n(0.0, missing));
+                }
+            }
+        }
+        self.next = src_t + frames as f64 / rate as f64;
+        self.buf.drain(..frames * 2).collect()
+    }
+}
+
 fn audio_thread(rx: Receiver<Cmd>, clock: Clock, generation: Arc<AtomicU64>) {
     let ring: Ring = Arc::new(Mutex::new(VecDeque::new()));
     // The output stream must live on this thread (it is not Send on every OS).
     let Some((_stream, rate)) = open_output(ring.clone()) else {
-        // No audio device: keep draining commands so senders never block.
         while rx.recv().is_ok() {}
         return;
     };
 
-    let mut track = Arc::new(Track::default());
+    let mut scene = Arc::new(Scene::default());
     let mut seen_gen = u64::MAX;
-    // Where decoding continues: (clip index, source time), timeline time.
-    let mut cursor: Option<(usize, f64)> = None;
-    let mut reader: Option<(usize, AudioReader)> = None;
+    let mut cursor = 0.0f64; // timeline time of the next sample to mix
+    let mut sources: HashMap<u64, Source> = HashMap::new();
+    let block_s = AUDIO_BLOCK as f64 / rate as f64;
 
     loop {
         let playing = clock.playing();
         let wait = if playing {
-            Duration::from_millis(10)
+            Duration::from_millis(5)
         } else {
             Duration::from_secs(3600)
         };
         match rx.recv_timeout(wait) {
-            Ok(Cmd::Track(t)) => track = t,
+            Ok(Cmd::Scene(s)) => scene = s,
             Ok(Cmd::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         while let Ok(cmd) = rx.try_recv() {
-            if let Cmd::Track(t) = cmd {
-                track = t;
+            if let Cmd::Scene(s) = cmd {
+                scene = s;
             }
         }
 
@@ -284,70 +456,72 @@ fn audio_thread(rx: Receiver<Cmd>, clock: Clock, generation: Arc<AtomicU64>) {
         if gen != seen_gen {
             seen_gen = gen;
             ring.lock().unwrap().clear();
-            reader = None;
-            cursor = track.hit(clock.now()).map(|h| (h.index, h.src_time));
+            cursor = clock.now();
         }
         if !clock.playing() {
             ring.lock().unwrap().clear();
             continue;
         }
 
-        // Keep the ring topped up.
         let want = (rate as f64 * 2.0 * AUDIO_AHEAD_S) as usize;
-        while ring.lock().unwrap().len() < want {
-            let Some((index, src_t)) = cursor else { break };
-            let Some(clip) = track.clips.get(index) else {
-                cursor = None;
-                break;
-            };
-            let remaining = clip.src_out - src_t;
-            if remaining <= 0.0 {
-                cursor = Some((
-                    index + 1,
-                    track.clips.get(index + 1).map_or(0.0, |c| c.src_in),
-                ));
-                reader = None;
-                continue;
-            }
-            let chunk: Vec<f32> = if clip.media.audio.is_some() {
-                if reader.as_ref().is_none_or(|(i, _)| *i != index) {
-                    reader = AudioReader::open(clip.path(), rate).ok().map(|mut r| {
-                        r.seek(src_t);
-                        (index, r)
-                    });
-                }
-                match reader.as_mut().and_then(|(_, r)| r.next_chunk()) {
-                    Some((t0, mut samples)) => {
-                        // Drop samples before the cursor (after a seek lands early).
-                        let skip =
-                            (((src_t - t0) * rate as f64).max(0.0) as usize * 2).min(samples.len());
-                        samples.drain(..skip);
-                        samples
-                    }
-                    None => silence(remaining.min(0.05), rate), // file ended early
-                }
-            } else {
-                silence(remaining.min(0.05), rate)
-            };
-            // Stop exactly at the clip's out point.
-            let max = (remaining * rate as f64) as usize * 2;
-            let take = chunk.len().min(max);
-            let advanced = (take / 2) as f64 / rate as f64;
-            cursor = Some((
-                index,
-                if take == max {
-                    clip.src_out
-                } else {
-                    src_t + advanced.max(1e-4)
-                },
-            ));
-            ring.lock().unwrap().extend(&chunk[..take]);
+        while ring.lock().unwrap().len() < want && cursor < scene.timeline.duration() + 0.5 {
+            let mix = mix_block(&scene.timeline, cursor, rate, &mut sources);
+            ring.lock().unwrap().extend(mix);
+            cursor += block_s;
         }
     }
 }
 
-fn silence(seconds: f64, rate: u32) -> Vec<f32> {
-    vec![0.0; ((seconds * rate as f64) as usize).max(1) * 2]
+/// Mixes one block of every audible clip starting at timeline time `t0`.
+fn mix_block(
+    timeline: &Timeline,
+    t0: f64,
+    rate: u32,
+    sources: &mut HashMap<u64, Source>,
+) -> Vec<f32> {
+    let t1 = t0 + AUDIO_BLOCK as f64 / rate as f64;
+    let mut mix = vec![0.0f32; AUDIO_BLOCK * 2];
+    let mut live = Vec::new();
+    for clip in timeline.audible_clips() {
+        if clip.end() <= t0 || clip.start >= t1 {
+            continue;
+        }
+        live.push(clip.id);
+        // Frames of this block the clip covers.
+        let first = (((clip.start - t0) * rate as f64).ceil().max(0.0) as usize).min(AUDIO_BLOCK);
+        let last = (((clip.end() - t0) * rate as f64).floor() as usize).min(AUDIO_BLOCK);
+        if last <= first {
+            continue;
+        }
+        let src_t = clip.src_at(t0 + first as f64 / rate as f64);
+        let src = match sources.entry(clip.id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                match AudioReader::open(clip.path(), rate) {
+                    Ok(reader) => e.insert(Source {
+                        reader,
+                        buf: VecDeque::new(),
+                        next: f64::NAN,
+                    }),
+                    Err(_) => continue,
+                }
+            }
+        };
+        let samples = src.take(src_t, last - first, rate);
+        let g0 = clip.gain_at(t0 + first as f64 / rate as f64);
+        let g1 = clip.gain_at(t0 + last as f64 / rate as f64);
+        let n = (last - first).max(1) as f32;
+        for (i, frame) in samples.chunks_exact(2).enumerate() {
+            let g = g0 + (g1 - g0) * i as f32 / n;
+            mix[(first + i) * 2] += frame[0] * g;
+            mix[(first + i) * 2 + 1] += frame[1] * g;
+        }
+    }
+    sources.retain(|id, _| live.contains(id));
+    for s in &mut mix {
+        *s = s.clamp(-1.0, 1.0);
+    }
+    mix
 }
 
 /// Opens the default output device. Returns the stream and its sample rate.
@@ -406,4 +580,127 @@ fn open_output(ring: Ring) -> Option<(cpal::Stream, u32)> {
     .ok()?;
     stream.play().ok()?;
     Some((stream, rate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Placement, Transform};
+
+    fn solid(w: usize, h: usize, rgb: [u8; 3]) -> RgbaFrame {
+        let mut pixels = Vec::with_capacity(w * h * 4);
+        for _ in 0..w * h {
+            pixels.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        RgbaFrame {
+            width: w,
+            height: h,
+            pixels,
+        }
+    }
+
+    fn px(canvas: &[u8], w: u32, x: u32, y: u32) -> [u8; 3] {
+        let i = ((y * w + x) * 4) as usize;
+        [canvas[i], canvas[i + 1], canvas[i + 2]]
+    }
+
+    #[test]
+    fn blit_places_crops_and_blends() {
+        let size = (40, 20);
+        let mut canvas = vec![0u8; 40 * 20 * 4];
+        let img = solid(10, 10, [200, 100, 0]);
+        let place = Placement {
+            full: [5.0, 5.0, 10.0, 10.0],
+            visible: [7.0, 5.0, 8.0, 10.0],
+        };
+        blit(&mut canvas, size, &img, &place, &Transform::default());
+        assert_eq!(
+            px(&canvas, 40, 6, 8),
+            [0, 0, 0],
+            "cropped-off column stays empty"
+        );
+        assert_eq!(px(&canvas, 40, 8, 8), [200, 100, 0]);
+        assert_eq!(px(&canvas, 40, 16, 8), [0, 0, 0]);
+
+        let half = Transform {
+            opacity: 0.5,
+            ..Default::default()
+        };
+        let white = solid(10, 10, [255, 255, 255]);
+        let p = Placement {
+            full: [30.0, 0.0, 10.0, 10.0],
+            visible: [30.0, 0.0, 10.0, 10.0],
+        };
+        blit(&mut canvas, size, &white, &p, &half);
+        let c = px(&canvas, 40, 35, 5);
+        assert!(
+            (126..=129).contains(&c[0]),
+            "half opacity over black: {c:?}"
+        );
+    }
+
+    #[test]
+    fn offscreen_layers_are_clipped() {
+        let mut canvas = vec![0u8; 8 * 8 * 4];
+        let img = solid(4, 4, [9, 9, 9]);
+        let place = Placement {
+            full: [-2.0, -2.0, 4.0, 4.0],
+            visible: [-2.0, -2.0, 4.0, 4.0],
+        };
+        blit(&mut canvas, (8, 8), &img, &place, &Transform::default());
+        assert_eq!(px(&canvas, 8, 1, 1), [9, 9, 9]);
+        assert_eq!(px(&canvas, 8, 2, 2), [0, 0, 0]);
+    }
+
+    #[test]
+    fn preview_keeps_aspect() {
+        assert_eq!(preview_size((2560, 1440)), (1280, 720));
+        assert_eq!(preview_size((1080, 1920)), (405, 720));
+        assert_eq!(preview_size((640, 360)), (640, 360));
+    }
+
+    /// Mixing a real file: the clip's audio lands at its timeline position.
+    #[test]
+    fn mixes_clip_audio_at_its_start() {
+        let dir = std::env::temp_dir().join(format!("cutline-mix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("tone.wav");
+        let ok = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000",
+                "-t",
+                "2",
+            ])
+            .arg(&src)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return;
+        }
+        ffmpeg_next::init().unwrap();
+        let media = Arc::new(crate::probe::probe(&src).unwrap());
+        let mut tl = Timeline::default();
+        let id = tl.append(media);
+        let r = tl.find(id).unwrap();
+        tl.get_mut(r).unwrap().start = 0.0;
+        tl.audio[0].clips[0].start = 1.0; // starts at 1 s
+        let mut sources = HashMap::new();
+        let rate = 48000;
+        let before = mix_block(&tl, 0.5, rate, &mut sources);
+        assert!(before.iter().all(|s| *s == 0.0), "silent before the clip");
+        let during = mix_block(&tl, 1.2, rate, &mut sources);
+        let peak = during.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.05, "tone audible during the clip, peak {peak}");
+        tl.audio[0].clips[0].volume = 0.0;
+        let muted = mix_block(&tl, 1.3, rate, &mut sources);
+        assert!(muted.iter().all(|s| s.abs() < 1e-6));
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

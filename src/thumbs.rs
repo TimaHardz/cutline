@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
-use crate::decode::{RgbaFrame, VideoReader};
+use crate::decode::{AudioReader, RgbaFrame, VideoReader};
 use crate::probe::MediaInfo;
 
 const THUMB_SIZE: (u32, u32) = (192, 108);
@@ -52,6 +52,10 @@ pub struct Thumbnails {
     done: Receiver<Done>,
     pub strips: HashMap<PathBuf, Strip>,
     requested: std::collections::HashSet<PathBuf>,
+    peak_jobs: Sender<Arc<MediaInfo>>,
+    peak_done: Receiver<(PathBuf, Vec<u8>)>,
+    peaks: HashMap<PathBuf, Vec<u8>>,
+    peaks_requested: std::collections::HashSet<PathBuf>,
 }
 
 impl Thumbnails {
@@ -74,15 +78,35 @@ impl Thumbnails {
                 repaint.request_repaint();
             });
         }
+        // Waveforms decode a file's whole audio track, so they get their own
+        // thread and never hold up the filmstrips.
+        let (peak_jobs, peak_rx) = channel::<Arc<MediaInfo>>();
+        let (peak_tx, peak_done) = channel();
+        std::thread::spawn(move || {
+            while let Ok(media) = peak_rx.recv() {
+                let peaks = make_peaks(&media.path);
+                if peak_tx.send((media.path.clone(), peaks)).is_err() {
+                    return;
+                }
+                repaint.request_repaint();
+            }
+        });
         Self {
             jobs,
             done,
             strips: HashMap::new(),
             requested: Default::default(),
+            peak_jobs,
+            peak_done,
+            peaks: HashMap::new(),
+            peaks_requested: Default::default(),
         }
     }
 
     pub fn request(&mut self, media: &Arc<MediaInfo>) {
+        if media.audio.is_some() && self.peaks_requested.insert(media.path.clone()) {
+            let _ = self.peak_jobs.send(media.clone());
+        }
         if media.video.is_some() && self.requested.insert(media.path.clone()) {
             let _ = self.jobs.send(Job {
                 media: media.clone(),
@@ -92,6 +116,9 @@ impl Thumbnails {
 
     /// Uploads finished thumbnails. Call once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok((path, peaks)) = self.peak_done.try_recv() {
+            self.peaks.insert(path, peaks);
+        }
         while let Ok(done) = self.done.try_recv() {
             let frames = done
                 .frames
@@ -111,6 +138,39 @@ impl Thumbnails {
     pub fn get(&self, path: &Path) -> Option<&Strip> {
         self.strips.get(path)
     }
+
+    /// Audio peaks for a file, one byte (0–255) per 1/`PEAKS_PER_SECOND` s.
+    pub fn peaks(&self, path: &Path) -> Option<&[u8]> {
+        self.peaks.get(path).map(|v| v.as_slice())
+    }
+}
+
+/// Decodes a file's audio at a low sample rate and keeps the loudest sample
+/// of each slice, scaled to a byte.
+pub fn make_peaks(path: &Path) -> Vec<u8> {
+    const RATE: u32 = 8000;
+    let per_peak = (RATE as f64 / crate::timeline::PEAKS_PER_SECOND) as usize;
+    let Ok(mut reader) = AudioReader::open(path, RATE) else {
+        return vec![];
+    };
+    let mut peaks = Vec::new();
+    let mut current = 0f32;
+    let mut count = 0usize;
+    while let Some((_, samples)) = reader.next_chunk() {
+        for frame in samples.chunks_exact(2) {
+            current = current.max(frame[0].abs()).max(frame[1].abs());
+            count += 1;
+            if count == per_peak {
+                peaks.push((current.min(1.0) * 255.0) as u8);
+                current = 0.0;
+                count = 0;
+            }
+        }
+    }
+    if count > 0 {
+        peaks.push((current.min(1.0) * 255.0) as u8);
+    }
+    peaks
 }
 
 fn make_strip(media: &MediaInfo) -> Vec<(f64, RgbaFrame)> {

@@ -7,11 +7,12 @@ use egui::{Color32, Key, Modifiers, RichText, TextureHandle, TextureOptions};
 
 use crate::export::{self, Encoder, ExportJob, Progress, Settings, SizeMode};
 use crate::layout;
-use crate::model::{Clip, History, Track};
-use crate::player::Player;
+use crate::model::{ClipRef, History, Timeline, TrackKind};
+use crate::player::{Player, Scene};
 use crate::probe::{self, MediaInfo};
+use crate::project::{self, Canvas, ProjectFile};
 use crate::theme;
-use crate::timeline::TimelineView;
+use crate::timeline::{ClipAction, TimelineView};
 use crate::updater::{self, CheckResult};
 
 pub(crate) enum UpdateState {
@@ -32,13 +33,10 @@ pub(crate) struct ImportResult {
     result: Result<MediaInfo, String>,
 }
 
-/// Output canvas: taken from the first clip added to the timeline.
-#[derive(Clone, Copy)]
-pub(crate) struct Canvas {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) fps: f64,
-}
+/// What "saved" means: the project as it was last written to disk.
+type SavedState = (Timeline, Option<Canvas>, [u8; 3]);
+
+const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 const RESOLUTIONS: [u32; 6] = [360, 480, 720, 1080, 1440, 2160];
 const FRAME_RATES: [f64; 9] = [0.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0];
@@ -84,10 +82,24 @@ pub struct CutlineApp {
     pub(crate) auto_add: Vec<PathBuf>,
     pub(crate) ffmpeg_version: String,
 
-    pub(crate) track: Track,
+    pub(crate) timeline: Timeline,
     pub(crate) history: History,
+    /// Output canvas: taken from the first video added, changeable in the inspector.
     pub(crate) canvas: Option<Canvas>,
-    pub(crate) timeline: TimelineView,
+    pub(crate) background: [u8; 3],
+    pub(crate) view: TimelineView,
+    pub(crate) project_path: Option<PathBuf>,
+    saved: SavedState,
+    last_autosave: Instant,
+    /// Project media that couldn't be found when it was opened.
+    pub(crate) missing: Vec<PathBuf>,
+    loading: Option<Receiver<Result<project::Loaded, String>>>,
+    /// Unsaved work found from a previous session, waiting for an answer.
+    pub(crate) recovery: Option<ProjectFile>,
+    /// Snapshot taken when an inspector or preview edit starts, for undo.
+    pub(crate) edit_snapshot: Option<Timeline>,
+    recovery_applied: bool,
+    edit_touched: Instant,
     pub(crate) player: Player,
     pub(crate) texture: Option<TextureHandle>,
     pub(crate) export: ExportDialog,
@@ -114,10 +126,23 @@ impl CutlineApp {
             import_rx,
             pending_imports: 0,
             ffmpeg_version: ffmpeg_version(),
-            track: Track::default(),
+            timeline: Timeline::default(),
             history: History::default(),
             canvas: None,
-            timeline: TimelineView::default(),
+            background: [0, 0, 0],
+            view: TimelineView::default(),
+            project_path: None,
+            saved: (Timeline::default(), None, [0, 0, 0]),
+            last_autosave: Instant::now(),
+            missing: Vec::new(),
+            loading: None,
+            recovery: project::autosave_path()
+                .filter(|p| p.exists())
+                .and_then(|p| ProjectFile::read(&p).ok())
+                .filter(|f| !f.timeline.is_empty()),
+            edit_snapshot: None,
+            recovery_applied: false,
+            edit_touched: Instant::now(),
             player: Player::new(cc.egui_ctx.clone()),
             thumbs: crate::thumbs::Thumbnails::new(cc.egui_ctx.clone()),
             search: String::new(),
@@ -160,6 +185,14 @@ impl CutlineApp {
                 self.import(children, ctx);
                 continue;
             }
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(project::EXTENSION))
+            {
+                self.auto_add.retain(|p| *p != path);
+                self.open_project_path(path, ctx);
+                continue;
+            }
             if self.media.iter().any(|m| m.path == path) {
                 continue;
             }
@@ -189,6 +222,15 @@ impl CutlineApp {
                 Err(e) => {
                     let name = done.path.file_name().unwrap_or_default().to_string_lossy();
                     self.errors.push(format!("{name}: {e}"));
+                }
+            }
+        }
+        if let Some(rx) = &self.loading {
+            if let Ok(result) = rx.try_recv() {
+                self.loading = None;
+                match result {
+                    Ok(loaded) => self.apply_loaded(loaded),
+                    Err(e) => self.errors.push(e),
                 }
             }
         }
@@ -226,45 +268,387 @@ impl CutlineApp {
         self.canvas.map_or(30.0, |c| c.fps)
     }
 
-    pub(crate) fn add_to_timeline(&mut self, media: Arc<MediaInfo>) {
-        if self.canvas.is_none() {
-            if let Some(v) = &media.video {
-                let (w, h) = (v.width.max(2), v.height.max(2));
-                let fps = if media.is_image() || v.fps <= 0.0 {
-                    30.0
-                } else {
-                    v.fps
-                };
-                self.canvas = Some(Canvas {
-                    width: w,
-                    height: h,
-                    fps,
-                });
-                self.export.height = h.min(2160);
-                self.export.video_mbps = export::suggested_kbps((w, h), fps) as f32 / 1000.0;
-            }
+    /// Sets the canvas from the first video on the timeline, if not set yet.
+    fn ensure_canvas(&mut self) {
+        if self.canvas.is_some() {
+            return;
         }
-        self.history.record(&self.track);
-        self.track.clips.push(Clip::new(media));
-        self.timeline.selected = Some(self.track.clips.len() - 1);
+        let Some(media) = self
+            .timeline
+            .all_clips()
+            .map(|c| c.media.clone())
+            .find(|m| m.video.is_some())
+        else {
+            return;
+        };
+        let v = media.video.as_ref().unwrap();
+        let (w, h) = (v.width.max(2) & !1, v.height.max(2) & !1);
+        let fps = if media.is_image() || v.fps <= 0.0 {
+            30.0
+        } else {
+            v.fps
+        };
+        let canvas = Canvas {
+            width: w,
+            height: h,
+            fps,
+        };
+        self.canvas = Some(canvas);
+        self.export.height = canvas.short_side().min(2160);
+        self.export.video_mbps = export::suggested_kbps((w, h), fps) as f32 / 1000.0;
+    }
+
+    pub(crate) fn add_to_timeline(&mut self, media: Arc<MediaInfo>) {
+        self.history.record(&self.timeline);
+        let id = self.timeline.append(media);
+        self.view.selected = Some(id);
+        self.ensure_canvas();
+    }
+
+    pub(crate) fn selected(&self) -> Option<ClipRef> {
+        crate::timeline::selected_ref(&self.view, &self.timeline)
+    }
+
+    pub(crate) fn locked_track(&self, r: ClipRef) -> bool {
+        self.timeline
+            .tracks(r.kind)
+            .get(r.track)
+            .is_some_and(|t| t.locked)
+    }
+
+    /// The clip an action without a clicked target applies to: the selected
+    /// clip, else whatever is on the main track at the playhead.
+    fn target_at(&self, t: f64) -> Option<ClipRef> {
+        let main = || {
+            self.timeline.video[0].clip_at(t).map(|clip| ClipRef {
+                kind: TrackKind::Video,
+                track: 0,
+                clip,
+            })
+        };
+        self.selected()
+            .filter(|r| self.timeline.get(*r).is_some_and(|c| c.contains(t)))
+            .or_else(main)
     }
 
     pub(crate) fn split(&mut self) {
-        let before = self.track.clone();
-        if self.track.split(self.player.time(), 1.0 / self.fps()) {
-            self.history.record(&before);
+        let t = self.player.time();
+        if let Some(r) = self.target_at(t).filter(|r| !self.locked_track(*r)) {
+            let before = self.timeline.clone();
+            if self.timeline.split(r, t, 1.0 / self.fps()) {
+                self.history.record(&before);
+            }
         }
     }
 
     pub(crate) fn delete_selected(&mut self) {
-        let index = self
-            .timeline
-            .selected
-            .or_else(|| self.track.hit(self.player.time()).map(|h| h.index));
-        if let Some(i) = index {
-            self.history.record(&self.track);
-            self.track.remove(i);
-            self.timeline.selected = None;
+        let r = self
+            .selected()
+            .or_else(|| self.target_at(self.player.time()));
+        if let Some(r) = r.filter(|r| !self.locked_track(*r)) {
+            self.history.record(&self.timeline);
+            self.timeline.remove(r);
+            self.view.selected = None;
+        }
+    }
+
+    pub(crate) fn detach_audio(&mut self, r: ClipRef) {
+        let before = self.timeline.clone();
+        if let Some(id) = self.timeline.detach_audio(r) {
+            self.history.record(&before);
+            self.view.selected = Some(id);
+        }
+    }
+
+    fn run_action(&mut self, action: ClipAction, id: u64) {
+        let Some(r) = self.timeline.find(id) else {
+            return;
+        };
+        if self.locked_track(r) {
+            return;
+        }
+        match action {
+            ClipAction::Split => {
+                let before = self.timeline.clone();
+                if self.timeline.split(r, self.player.time(), 1.0 / self.fps()) {
+                    self.history.record(&before);
+                }
+            }
+            ClipAction::Delete => {
+                self.history.record(&self.timeline);
+                self.timeline.remove(r);
+                self.view.selected = None;
+            }
+            ClipAction::DetachAudio => self.detach_audio(r),
+            ClipAction::ToggleAudio => {
+                self.history.record(&self.timeline);
+                if let Some(c) = self.timeline.get_mut(r) {
+                    c.audio_muted = !c.audio_muted;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_timeline_output(&mut self, out: crate::timeline::Output) {
+        if let Some((action, id)) = out.action {
+            self.run_action(action, id);
+        }
+        self.ensure_canvas();
+        if let Some(seek) = out.seek {
+            self.sync_scene();
+            self.player.seek(seek);
+        }
+    }
+
+    /// Call after an inspector or preview edit with the timeline as it was
+    /// before; the edit becomes one undo step when the gesture ends.
+    pub(crate) fn track_edit(&mut self, before: Timeline) {
+        if before != self.timeline {
+            if self.edit_snapshot.is_none() {
+                self.edit_snapshot = Some(before);
+            }
+            self.edit_touched = Instant::now();
+        }
+    }
+
+    /// Turns a finished inspector/preview edit into an undo step.
+    pub(crate) fn commit_edit(&mut self) {
+        if let Some(before) = self.edit_snapshot.take() {
+            if before != self.timeline {
+                self.history.record(&before);
+            }
+        }
+    }
+
+    fn maybe_commit_edit(&mut self, ctx: &egui::Context) {
+        if self.edit_snapshot.is_none() {
+            return;
+        }
+        let busy = ctx.input(|i| i.pointer.any_down()) || ctx.egui_wants_keyboard_input();
+        // Scroll-wheel resizing has no "release", so wait for a short pause.
+        if !busy && self.edit_touched.elapsed().as_secs_f32() > 0.4 {
+            self.commit_edit();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+
+    pub(crate) fn scene(&self) -> Scene {
+        Scene {
+            timeline: self.timeline.clone(),
+            canvas: self.canvas.map_or((1920, 1080), |c| c.size()),
+            background: self.background,
+        }
+    }
+
+    pub(crate) fn sync_scene(&mut self) {
+        let scene = self.scene();
+        self.player.set_scene(scene);
+    }
+
+    // ---- Projects -------------------------------------------------------
+
+    fn state(&self) -> SavedState {
+        (self.timeline.clone(), self.canvas, self.background)
+    }
+
+    pub(crate) fn dirty(&self) -> bool {
+        self.saved.0 != self.timeline
+            || self.saved.1 != self.canvas
+            || self.saved.2 != self.background
+    }
+
+    pub(crate) fn project_title(&self) -> String {
+        let name = project::display_name(self.project_path.as_deref());
+        if self.dirty() && !self.timeline.is_empty() {
+            format!("{name} •")
+        } else {
+            name
+        }
+    }
+
+    fn project_file(&self) -> ProjectFile {
+        ProjectFile::new(self.canvas, self.background, &self.media, &self.timeline)
+    }
+
+    pub(crate) fn save(&mut self, save_as: bool) {
+        let path = match (&self.project_path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => {
+                let name = format!(
+                    "{}.{}",
+                    project::display_name(self.project_path.as_deref()),
+                    project::EXTENSION
+                );
+                let mut dialog = rfd::FileDialog::new()
+                    .add_filter("Cutline project", &[project::EXTENSION])
+                    .set_file_name(name);
+                if let Some(dir) = self
+                    .timeline
+                    .all_clips()
+                    .next()
+                    .and_then(|c| c.path.parent())
+                {
+                    dialog = dialog.set_directory(dir);
+                }
+                let Some(mut p) = dialog.save_file() else {
+                    return;
+                };
+                if p.extension().is_none() {
+                    p.set_extension(project::EXTENSION);
+                }
+                p
+            }
+        };
+        match self.project_file().save(&path) {
+            Ok(()) => {
+                self.project_path = Some(path);
+                self.saved = self.state();
+                self.remove_autosave();
+            }
+            Err(e) => self.errors.push(e),
+        }
+    }
+
+    pub(crate) fn open_project_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Cutline project", &[project::EXTENSION])
+            .pick_file()
+        {
+            self.open_project_path(path, ctx);
+        }
+    }
+
+    /// Reads a project and probes its media in the background.
+    pub(crate) fn open_project_path(&mut self, path: PathBuf, ctx: &egui::Context) {
+        match ProjectFile::read(&path) {
+            Ok(mut file) => {
+                file.origin = Some(path);
+                self.open_project_file(file, ctx);
+            }
+            Err(e) => self.errors.push(e),
+        }
+    }
+
+    pub(crate) fn open_project_file(&mut self, file: ProjectFile, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Ok(project::load(file)));
+            ctx.request_repaint();
+        });
+        self.loading = Some(rx);
+    }
+
+    pub(crate) fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    fn apply_loaded(&mut self, loaded: project::Loaded) {
+        let project::Loaded {
+            file,
+            media,
+            missing,
+        } = loaded;
+        let recovered = self.recovery_applied;
+        self.player.pause();
+        self.timeline = file.timeline;
+        self.timeline.normalize();
+        self.canvas = file.canvas;
+        self.background = file.background;
+        self.media = media;
+        self.missing = missing;
+        self.history.clear();
+        self.view = TimelineView::default();
+        self.project_path = file.origin;
+        self.saved = self.state();
+        if recovered {
+            // Recovered work isn't on disk yet: keep it marked unsaved.
+            self.saved.0 = Timeline::default();
+        }
+        self.recovery_applied = false;
+        if let Some(c) = self.canvas {
+            self.export.height = c.short_side().min(2160);
+        }
+        self.sync_scene();
+        self.player.seek(0.0);
+    }
+
+    pub(crate) fn new_project(&mut self) {
+        self.player.pause();
+        self.timeline = Timeline::default();
+        self.canvas = None;
+        self.background = [0, 0, 0];
+        self.media.clear();
+        self.missing.clear();
+        self.history.clear();
+        self.view = TimelineView::default();
+        self.project_path = None;
+        self.saved = self.state();
+        self.remove_autosave();
+    }
+
+    /// Points at a folder and looks for the missing files there by name.
+    pub(crate) fn relink_missing(&mut self) {
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let mut loaded = project::Loaded {
+            file: self.project_file(),
+            media: self.media.clone(),
+            missing: std::mem::take(&mut self.missing),
+        };
+        let found = project::relink(&mut loaded, &dir);
+        self.missing = loaded.missing;
+        if found > 0 {
+            self.history.record(&self.timeline);
+            self.timeline = loaded.file.timeline;
+            self.media = loaded.media;
+        }
+    }
+
+    pub(crate) fn recover(&mut self, ctx: &egui::Context, accept: bool) {
+        if let Some(file) = self.recovery.take() {
+            if accept {
+                self.recovery_applied = true;
+                self.open_project_file(file, ctx);
+            } else {
+                self.remove_autosave();
+            }
+        }
+    }
+
+    fn autosave(&mut self, force: bool) {
+        if self.recovery.is_some() || self.loading.is_some() {
+            return; // never overwrite work that hasn't been recovered yet
+        }
+        if !force && self.last_autosave.elapsed() < AUTOSAVE_EVERY {
+            return;
+        }
+        self.last_autosave = Instant::now();
+        if !self.dirty() || self.timeline.is_empty() {
+            return;
+        }
+        if let Some(path) = project::autosave_path() {
+            let mut file = self.project_file();
+            file.origin = self.project_path.clone();
+            let _ = file.save(&path);
+        }
+    }
+
+    fn remove_autosave(&self) {
+        if let Some(path) = project::autosave_path() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// On close: unsaved work stays in the autosave and is offered next
+    /// launch; a clean project leaves nothing behind.
+    fn on_close(&mut self) {
+        if self.dirty() && !self.timeline.is_empty() {
+            self.autosave(true);
+        } else if self.recovery.is_none() {
+            self.remove_autosave();
         }
     }
 
@@ -308,15 +692,78 @@ impl CutlineApp {
             self.player.seek(0.0);
         }
         if key(none, Key::End) {
-            self.player.seek(self.track.duration());
+            self.player.seek(self.timeline.duration());
+        }
+        if ctx.input(|i| i.modifiers.command) {
+            self.commit_edit();
         }
         if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || key(Modifiers::COMMAND, Key::Y) {
-            self.history.redo(&mut self.track);
+            self.history.redo(&mut self.timeline);
         } else if key(Modifiers::COMMAND, Key::Z) {
-            self.history.undo(&mut self.track);
+            self.history.undo(&mut self.timeline);
         }
-        if key(Modifiers::COMMAND, Key::E) && !self.track.clips.is_empty() {
+        if key(Modifiers::COMMAND, Key::E) && !self.timeline.is_empty() {
             self.export.open = true;
+        }
+        if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
+            self.save(true);
+        } else if key(Modifiers::COMMAND, Key::S) {
+            self.save(false);
+        }
+        if key(Modifiers::COMMAND, Key::O) {
+            self.open_project_dialog(ctx);
+        }
+        if key(Modifiers::COMMAND, Key::D) {
+            if let Some(r) = self.selected().filter(|r| !self.locked_track(*r)) {
+                self.detach_audio(r);
+            }
+        }
+    }
+
+    /// Asks whether to restore unsaved work from the last session.
+    fn recovery_window(&mut self, ctx: &egui::Context) {
+        if self.is_loading() {
+            egui::Window::new("Opening project")
+                .title_bar(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Opening project…");
+                    });
+                });
+            return;
+        }
+        let Some(file) = &self.recovery else {
+            return;
+        };
+        let name = project::display_name(file.origin.as_deref());
+        let clips = file.timeline.clip_count();
+        let length = probe::format_duration(file.timeline.duration());
+        let mut answer = None;
+        egui::Window::new("Restore unsaved work?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.label(format!(
+                    "Cutline closed with unsaved changes to \"{name}\" ({clips} clips, {length})."
+                ));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if layout::primary_button(ui, "Restore", true).clicked() {
+                        answer = Some(true);
+                    }
+                    ui.add_space(6.0);
+                    if theme::hold_button(ui, "Hold to discard", theme::danger()).changed() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if let Some(accept) = answer {
+            self.recover(ctx, accept);
         }
     }
 
@@ -392,7 +839,7 @@ impl CutlineApp {
                 }
             }
         }
-        if self.track.clips.is_empty() {
+        if self.timeline.is_empty() {
             self.texture = None;
         }
     }
@@ -439,7 +886,7 @@ impl CutlineApp {
             height: 1080,
             fps: 30.0,
         });
-        let duration = self.track.duration();
+        let duration = self.timeline.duration();
         let mut open = self.export.open;
         let mut start = false;
         let mut cancel = false;
@@ -618,7 +1065,7 @@ impl CutlineApp {
     }
 
     fn start_export(&mut self, ctx: &egui::Context, canvas: Canvas, duration: f64) {
-        let first = self.track.clips.first().map(|c| c.path().clone());
+        let first = self.timeline.all_clips().next().map(|c| c.path.clone());
         let default_name = first
             .as_ref()
             .map(|p| {
@@ -646,8 +1093,11 @@ impl CutlineApp {
         });
         let (tx, rx) = channel();
         let job = export::start(
-            self.track.clone(),
-            (canvas.width, canvas.height),
+            export::Job {
+                timeline: self.timeline.clone(),
+                canvas: canvas.size(),
+                background: self.background,
+            },
             settings,
             path,
             tx,
@@ -690,7 +1140,17 @@ impl eframe::App for CutlineApp {
         self.poll_background();
         self.thumbs.poll(ctx);
         self.handle_drops(ctx);
+        // A new press starts a new gesture: finish any pending edit first.
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            self.commit_edit();
+        }
         self.handle_keys(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.on_close();
+        } else {
+            self.autosave(false);
+            ctx.request_repaint_after(AUTOSAVE_EVERY);
+        }
 
         let g = layout::GAP;
         egui::Panel::top("top")
@@ -698,8 +1158,11 @@ impl eframe::App for CutlineApp {
             .frame(layout::gap_frame(14.0, 14.0, 8.0, 4.0))
             .show(ui, |ui| self.top_bar(ui));
 
+        // The timeline grows with its tracks, up to about half the window.
+        let rows_h = crate::timeline::rows_height(&self.timeline);
+        let max_h = (ctx.content_rect().height() * 0.5).max(220.0);
         egui::Panel::bottom("timeline")
-            .exact_size(196.0)
+            .exact_size((rows_h + 80.0).clamp(200.0, max_h))
             .frame(layout::gap_frame(g, g, 0.0, g))
             .show(ui, |ui| layout::card(ui, |ui| self.timeline_panel(ui)));
 
@@ -723,14 +1186,12 @@ impl eframe::App for CutlineApp {
             .frame(layout::gap_frame(g, g, g, g))
             .show(ui, |ui| layout::card(ui, |ui| self.preview(ui)));
 
-        self.player.set_track(&self.track);
-        if self
-            .timeline
-            .selected
-            .is_some_and(|i| i >= self.track.clips.len())
-        {
-            self.timeline.selected = None;
+        self.maybe_commit_edit(ctx);
+        self.sync_scene();
+        if self.selected().is_none() {
+            self.view.selected = None;
         }
+        self.recovery_window(ctx);
         self.export_window(ctx);
         self.update_overlay(ctx);
         if self.player.clock.playing() {
@@ -740,13 +1201,17 @@ impl eframe::App for CutlineApp {
 }
 
 fn res_label(h: u32, canvas: Canvas) -> String {
-    let (w, hh) = export::output_size((canvas.width, canvas.height), h);
+    let (w, hh) = export::output_size(canvas.size(), h);
     let name = match h {
         1440 => "1440p (2K)".to_string(),
         2160 => "2160p (4K)".to_string(),
         _ => format!("{h}p"),
     };
-    let source = if h == canvas.height { " · source" } else { "" };
+    let source = if h == canvas.short_side() {
+        " · source"
+    } else {
+        ""
+    };
     format!("{name} · {w}×{hh}{source}")
 }
 

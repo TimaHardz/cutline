@@ -1,16 +1,28 @@
-//! The timeline widget: ruler, one track of clips, playhead.
+//! The timeline widget: ruler, track headers, video and audio rows, playhead.
+//!
+//! Interactions: click a clip to select it; drag a clip to move it (also to
+//! another track of the same kind, or above the top row for a new track);
+//! drag a clip edge to trim; drag on the ruler or empty space to scrub; drop
+//! files from the media bin onto a row. Edges snap to other clips and the playhead.
+
+use std::sync::Arc;
 
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 
-use crate::model::{History, Track};
+use crate::model::{Clip, ClipRef, History, Timeline, TrackKind};
+use crate::probe::MediaInfo;
 use crate::theme;
 use crate::thumbs::Thumbnails;
 
 const RULER_H: f32 = 24.0;
-const TRACK_H: f32 = 76.0;
+const VIDEO_H: f32 = 58.0;
+const AUDIO_H: f32 = 40.0;
+const ROW_GAP: f32 = 4.0;
+pub const HEADER_W: f32 = 92.0;
 const EDGE_GRAB_PX: f32 = 7.0;
+const SNAP_PX: f32 = 8.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Edge {
     Left,
     Right,
@@ -20,20 +32,37 @@ enum Edge {
 enum Drag {
     Scrub,
     Trim {
-        index: usize,
+        id: u64,
         edge: Edge,
         orig: f64,
         start_x: f32,
     },
+    Move {
+        id: u64,
+        kind: TrackKind,
+        grab: f64,
+        start_pos: Pos2,
+        moved: bool,
+        ghost: Option<(usize, f64)>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct Row {
+    kind: TrackKind,
+    track: usize,
+    rect: Rect,
 }
 
 pub struct TimelineView {
     /// Pixels per second.
     pub zoom: f32,
-    /// Timeline time at the left edge.
+    /// Timeline time at the left edge of the clip area.
     pub offset: f64,
-    pub selected: Option<usize>,
+    /// Selected clip id.
+    pub selected: Option<u64>,
     drag: Option<Drag>,
+    context_clip: Option<u64>,
 }
 
 impl Default for TimelineView {
@@ -43,170 +72,397 @@ impl Default for TimelineView {
             offset: 0.0,
             selected: None,
             drag: None,
+            context_clip: None,
         }
     }
 }
 
+#[derive(Default)]
 pub struct Output {
     pub seek: Option<f64>,
-    pub changed: bool,
+    /// A context-menu action the app should run on a clip.
+    pub action: Option<(ClipAction, u64)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClipAction {
+    Split,
+    Delete,
+    DetachAudio,
+    ToggleAudio,
+}
+
+/// Waveform resolution: peaks per second of audio (see `thumbs::make_peaks`).
+pub const PEAKS_PER_SECOND: f64 = 50.0;
+
 impl TimelineView {
-    /// Fits the whole track into `width` pixels.
     pub fn fit(&mut self, duration: f64, width: f32) {
         if duration > 0.0 {
-            self.zoom = ((width - 40.0) / duration as f32).clamp(0.5, 2000.0);
+            self.zoom = ((width - HEADER_W - 40.0) / duration as f32).clamp(0.5, 2000.0);
             self.offset = 0.0;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
-        track: &mut Track,
+        timeline: &mut Timeline,
         history: &mut History,
         playhead: f64,
         playing: bool,
         fps: f64,
         thumbs: &Thumbnails,
     ) -> Output {
-        let mut out = Output {
-            seek: None,
-            changed: false,
-        };
-        let size = Vec2::new(ui.available_width(), RULER_H + TRACK_H + 16.0);
-        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let mut out = Output::default();
+        let width = ui.available_width();
+        let height = rows_height(timeline).max(ui.available_height());
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        let duration = track.duration();
+        let duration = timeline.duration();
+        let area = Rect::from_min_max(Pos2::new(rect.left() + HEADER_W, rect.top()), rect.max);
 
-        // Zoom (Ctrl+wheel) around the pointer; scroll with the wheel.
+        // Zoom (Ctrl+wheel) around the pointer; scroll sideways with the wheel.
         if resp.hovered() {
             let (scroll, zoom_delta, pointer) =
                 ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
             if zoom_delta != 1.0 {
-                let px = pointer.map_or(rect.center().x, |p| p.x) - rect.left();
+                let px = pointer.map_or(area.center().x, |p| p.x) - area.left();
                 let t_at = self.offset + (px / self.zoom) as f64;
                 self.zoom = (self.zoom * zoom_delta).clamp(0.5, 2000.0);
                 self.offset = t_at - (px / self.zoom) as f64;
-            } else {
+            } else if scroll.x != 0.0 || scroll.y != 0.0 {
                 let delta = if scroll.x != 0.0 { scroll.x } else { scroll.y };
                 self.offset -= (delta / self.zoom) as f64;
             }
         }
-        // Keep the playhead in view while playing.
-        let visible = (rect.width() / self.zoom) as f64;
+        let visible = (area.width() / self.zoom) as f64;
         if playing && (playhead < self.offset || playhead > self.offset + visible * 0.95) {
             self.offset = playhead - visible * 0.1;
         }
         self.offset = self.offset.clamp(0.0, (duration - visible * 0.5).max(0.0));
 
-        let x_of = |t: f64| rect.left() + ((t - self.offset) as f32) * self.zoom;
-        let t_of = |x: f32| (self.offset + ((x - rect.left()) / self.zoom) as f64).max(0.0);
+        let zoom = self.zoom;
+        let offset = self.offset;
+        let x_of = move |t: f64| area.left() + ((t - offset) as f32) * zoom;
+        let t_of = move |x: f32| (offset + ((x - area.left()) / zoom) as f64).max(0.0);
 
         painter.rect_filled(rect, 8.0, theme::bg(5));
-        self.paint_ruler(&painter, rect, x_of, duration.max(visible));
+        self.paint_ruler(&painter, area, x_of, duration.max(visible));
 
-        let track_rect = Rect::from_min_size(
-            Pos2::new(rect.left(), rect.top() + RULER_H + 6.0),
-            Vec2::new(rect.width(), TRACK_H),
-        );
-        painter.rect_filled(track_rect, 6.0, theme::bg(4).gamma_multiply(0.6));
+        // Row layout: video tracks top-down (highest layer first), then audio.
+        let mut rows = Vec::new();
+        let mut y = rect.top() + RULER_H + 18.0;
+        for track in (0..timeline.video.len()).rev() {
+            rows.push(Row {
+                kind: TrackKind::Video,
+                track,
+                rect: Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(width, VIDEO_H)),
+            });
+            y += VIDEO_H + ROW_GAP;
+        }
+        for track in 0..timeline.audio.len() {
+            rows.push(Row {
+                kind: TrackKind::Audio,
+                track,
+                rect: Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(width, AUDIO_H)),
+            });
+            y += AUDIO_H + ROW_GAP;
+        }
+
+        // Track headers and row backgrounds.
+        for row in &rows {
+            let content = Rect::from_min_max(Pos2::new(area.left(), row.rect.top()), row.rect.max);
+            let main = Timeline::is_main(row.kind, row.track);
+            painter.rect_filled(
+                content,
+                6.0,
+                if main {
+                    theme::bg(4)
+                } else {
+                    theme::bg(4).gamma_multiply(0.7)
+                },
+            );
+            self.track_header(ui, &painter, row, timeline, history);
+        }
 
         // Clips.
-        let mut start = 0.0;
-        let mut hover_edge = None;
         let pointer = resp.hover_pos();
-        for (i, clip) in track.clips.iter().enumerate() {
-            let end = start + clip.duration();
-            let r = Rect::from_x_y_ranges(x_of(start)..=x_of(end), track_rect.y_range())
-                .shrink2(Vec2::new(0.5, 2.0));
-            if r.right() >= rect.left() && r.left() <= rect.right() {
-                self.paint_clip(&painter, r, clip, i, thumbs);
-            }
-            if let Some(p) = pointer {
-                if track_rect.y_range().contains(p.y) {
-                    if (p.x - x_of(start)).abs() < EDGE_GRAB_PX && p.x >= x_of(start) - 1.0 {
-                        hover_edge = Some((i, Edge::Left));
-                    } else if (p.x - x_of(end)).abs() < EDGE_GRAB_PX && hover_edge.is_none() {
-                        hover_edge = Some((i, Edge::Right));
+        let mut hover_edge: Option<(u64, Edge)> = None;
+        let mut hover_clip: Option<(u64, TrackKind)> = None;
+        let moving = match self.drag {
+            Some(Drag::Move {
+                id, moved: true, ..
+            }) => Some(id),
+            _ => None,
+        };
+        for row in &rows {
+            let track = &timeline.tracks(row.kind)[row.track];
+            let lane = row.rect.shrink2(Vec2::new(0.0, 2.0));
+            for clip in &track.clips {
+                let r = Rect::from_x_y_ranges(x_of(clip.start)..=x_of(clip.end()), lane.y_range())
+                    .shrink2(Vec2::new(0.5, 0.0));
+                if r.right() < area.left() || r.left() > area.right() {
+                    continue;
+                }
+                let dim = moving == Some(clip.id);
+                self.paint_clip(
+                    &painter.with_clip_rect(area),
+                    r,
+                    clip,
+                    row.kind,
+                    thumbs,
+                    dim,
+                );
+                if let Some(p) = pointer {
+                    if lane.y_range().contains(p.y) && p.x >= area.left() && !track.locked {
+                        if (p.x - r.left()).abs() < EDGE_GRAB_PX {
+                            hover_edge = Some((clip.id, Edge::Left));
+                        } else if (p.x - r.right()).abs() < EDGE_GRAB_PX && hover_edge.is_none() {
+                            hover_edge = Some((clip.id, Edge::Right));
+                        } else if r.contains(p) {
+                            hover_clip = Some((clip.id, row.kind));
+                        }
                     }
                 }
             }
-            start = end;
         }
 
         if hover_edge.is_some() || matches!(self.drag, Some(Drag::Trim { .. })) {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        } else if matches!(self.drag, Some(Drag::Move { moved: true, .. })) {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        } else if hover_clip.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
         }
 
         let min_len = 1.0 / fps.max(1.0);
         if resp.drag_started() {
             let p = resp.interact_pointer_pos().unwrap_or_default();
-            self.drag = Some(match hover_edge {
-                Some((index, edge)) => {
-                    history.record(track);
-                    self.selected = Some(index);
-                    let clip = &track.clips[index];
-                    let orig = match edge {
-                        Edge::Left => clip.src_in,
-                        Edge::Right => clip.src_out,
-                    };
-                    Drag::Trim {
-                        index,
-                        edge,
-                        orig,
-                        start_x: p.x,
-                    }
+            self.drag = Some(if let Some((id, edge)) = hover_edge {
+                history.record(timeline);
+                self.selected = Some(id);
+                let c = timeline.get(timeline.find(id).unwrap()).unwrap();
+                let orig = if edge == Edge::Left {
+                    c.src_in
+                } else {
+                    c.src_out
+                };
+                Drag::Trim {
+                    id,
+                    edge,
+                    orig,
+                    start_x: p.x,
                 }
-                None => Drag::Scrub,
+            } else if let Some((id, kind)) = hover_clip {
+                self.selected = Some(id);
+                let c = timeline.get(timeline.find(id).unwrap()).unwrap();
+                Drag::Move {
+                    id,
+                    kind,
+                    grab: t_of(p.x) - c.start,
+                    start_pos: p,
+                    moved: false,
+                    ghost: None,
+                }
+            } else {
+                Drag::Scrub
             });
         }
+
         if resp.dragged() {
             if let Some(p) = resp.interact_pointer_pos() {
-                match self.drag {
+                match &mut self.drag {
                     Some(Drag::Scrub) => out.seek = Some(t_of(p.x).min(duration)),
                     Some(Drag::Trim {
-                        index,
+                        id,
                         edge,
                         orig,
                         start_x,
                     }) => {
-                        let delta = ((p.x - start_x) / self.zoom) as f64;
-                        match edge {
-                            Edge::Left => track.trim_start(index, orig + delta, min_len),
-                            Edge::Right => track.trim_end(index, orig + delta, min_len),
+                        if let Some(r) = timeline.find(*id) {
+                            let mut delta = ((p.x - *start_x) / zoom) as f64;
+                            // Snap the moving edge to other edges and the playhead.
+                            let c = timeline.get(r).unwrap();
+                            let edge_t = match edge {
+                                Edge::Left => c.start + (*orig + delta - c.src_in),
+                                Edge::Right => c.start + (*orig + delta - c.src_in),
+                            };
+                            if let Some(s) =
+                                snap(edge_t, &timeline.edges(Some(*id)), playhead, zoom)
+                            {
+                                delta += s - edge_t;
+                            }
+                            match edge {
+                                Edge::Left => timeline.trim_start(r, *orig + delta, min_len),
+                                Edge::Right => timeline.trim_end(r, *orig + delta, min_len),
+                            }
+                            let c = timeline.get(timeline.find(*id).unwrap()).unwrap();
+                            out.seek = Some(match edge {
+                                Edge::Left => c.start,
+                                Edge::Right => c.end() - min_len,
+                            });
                         }
-                        out.changed = true;
-                        // Show the frame at the edge being trimmed.
-                        let clip_start = track.clip_start(index);
-                        out.seek = Some(match edge {
-                            Edge::Left => clip_start,
-                            Edge::Right => clip_start + track.clips[index].duration() - min_len,
-                        });
+                    }
+                    Some(Drag::Move {
+                        id,
+                        kind,
+                        grab,
+                        start_pos,
+                        moved,
+                        ghost,
+                    }) => {
+                        if !*moved && p.distance(*start_pos) > 4.0 {
+                            *moved = true;
+                        }
+                        if *moved {
+                            if let Some(c) = timeline.find(*id).and_then(|r| timeline.get(r)) {
+                                let len = c.duration();
+                                let mut start = (t_of(p.x) - *grab).max(0.0);
+                                let edges = timeline.edges(Some(*id));
+                                if let Some(s) = snap(start, &edges, playhead, zoom) {
+                                    start = s;
+                                } else if let Some(s) = snap(start + len, &edges, playhead, zoom) {
+                                    start = s - len;
+                                }
+                                let track = row_for(&rows, *kind, p.y, timeline);
+                                *ghost = Some((track, start.max(0.0)));
+                            }
+                        }
                     }
                     None => {}
                 }
             }
         }
+
+        // Ghost of a clip being moved.
+        if let Some(Drag::Move {
+            id,
+            kind,
+            moved: true,
+            ghost: Some((track, start)),
+            ..
+        }) = self.drag
+        {
+            if let Some(c) = timeline.find(id).and_then(|r| timeline.get(r)) {
+                self.paint_ghost(
+                    &painter.with_clip_rect(area),
+                    &rows,
+                    kind,
+                    track,
+                    x_of(start),
+                    x_of(start + c.duration()),
+                );
+            }
+        }
+
         if resp.drag_stopped() {
+            if let Some(Drag::Move {
+                id,
+                moved: true,
+                ghost: Some((track, start)),
+                ..
+            }) = self.drag
+            {
+                if let Some(r) = timeline.find(id) {
+                    history.record(timeline);
+                    timeline.move_clip(r, track, start);
+                }
+            }
             self.drag = None;
         }
+
         if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
-                let t = t_of(p.x);
-                self.selected = if track_rect.contains(p) {
-                    track.hit(t).map(|h| h.index)
+                match hover_clip.or(hover_edge.map(|(id, _)| (id, TrackKind::Video))) {
+                    Some((id, _)) => self.selected = Some(id),
+                    None => {
+                        self.selected = None;
+                        if p.x >= area.left() {
+                            out.seek = Some(t_of(p.x).min(duration));
+                        }
+                    }
+                }
+            }
+        }
+        if resp.secondary_clicked() {
+            self.context_clip = hover_clip.map(|(id, _)| id);
+            if let Some(id) = self.context_clip {
+                self.selected = Some(id);
+            }
+        }
+        if let Some(id) = self.context_clip {
+            let clip = timeline.find(id).and_then(|r| timeline.get(r)).cloned();
+            resp.context_menu(|ui| {
+                let Some(clip) = &clip else { return };
+                if ui.button("✂ Split at playhead").clicked() {
+                    out.action = Some((ClipAction::Split, id));
+                    ui.close();
+                }
+                if clip.media.video.is_some() && clip.media.audio.is_some() {
+                    let is_video_track = timeline
+                        .find(id)
+                        .is_some_and(|r| r.kind == TrackKind::Video);
+                    if is_video_track && !clip.audio_muted && ui.button("🎵 Detach audio").clicked()
+                    {
+                        out.action = Some((ClipAction::DetachAudio, id));
+                        ui.close();
+                    }
+                    let label = if clip.audio_muted {
+                        "🔊 Unmute clip audio"
+                    } else {
+                        "🔇 Mute clip audio"
+                    };
+                    if ui.button(label).clicked() {
+                        out.action = Some((ClipAction::ToggleAudio, id));
+                        ui.close();
+                    }
+                }
+                if ui.button("🗑 Delete").clicked() {
+                    out.action = Some((ClipAction::Delete, id));
+                    ui.close();
+                }
+            });
+        }
+
+        // Files dragged in from the media bin.
+        if let Some(media) = egui::DragAndDrop::payload::<Arc<MediaInfo>>(ui.ctx()) {
+            if let Some(p) = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p)) {
+                let kind = if media.video.is_some() {
+                    TrackKind::Video
                 } else {
-                    None
+                    TrackKind::Audio
                 };
-                out.seek = Some(t.min(duration));
+                let track = row_for(&rows, kind, p.y, timeline);
+                let len = if media.is_image() {
+                    crate::model::IMAGE_CLIP_SECONDS
+                } else {
+                    media.duration_s
+                };
+                let start = t_of(p.x);
+                self.paint_ghost(
+                    &painter.with_clip_rect(area),
+                    &rows,
+                    kind,
+                    track,
+                    x_of(start),
+                    x_of(start + len),
+                );
+                if ui.input(|i| i.pointer.any_released()) {
+                    if let Some(media) = egui::DragAndDrop::take_payload::<Arc<MediaInfo>>(ui.ctx())
+                    {
+                        history.record(timeline);
+                        let id = timeline.insert((*media).clone(), kind, track, start);
+                        self.selected = Some(id);
+                    }
+                }
             }
         }
 
         // Playhead: a line with a rounded handle on the ruler.
         let x = x_of(playhead);
-        if rect.x_range().contains(x) {
+        if area.x_range().contains(x) {
             let color = theme::accent();
             painter.line_segment(
                 [Pos2::new(x, rect.top() + 4.0), Pos2::new(x, rect.bottom())],
@@ -216,11 +472,11 @@ impl TimelineView {
                 Rect::from_center_size(Pos2::new(x, rect.top() + 10.0), Vec2::new(12.0, 16.0));
             painter.rect_filled(handle, 4.0, color);
         }
-        if track.clips.is_empty() {
+        if timeline.is_empty() {
             painter.text(
-                track_rect.center(),
+                rows[0].rect.center() + Vec2::new(HEADER_W / 2.0, 0.0),
                 Align2::CENTER_CENTER,
-                "Double-click a file in the media bin to add it here",
+                "Drag files here from the media bin, or double-click them",
                 FontId::proportional(13.0),
                 Color32::from_gray(130),
             );
@@ -228,48 +484,165 @@ impl TimelineView {
         out
     }
 
+    fn track_header(
+        &self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        row: &Row,
+        timeline: &mut Timeline,
+        history: &mut History,
+    ) {
+        let header =
+            Rect::from_min_size(row.rect.min, Vec2::new(HEADER_W - 6.0, row.rect.height()));
+        painter.rect_filled(header, 6.0, theme::bg(3));
+        let name = match row.kind {
+            TrackKind::Video if row.track == 0 => "Main".to_string(),
+            TrackKind::Video => format!("V{}", row.track + 1),
+            TrackKind::Audio => format!("A{}", row.track + 1),
+        };
+        painter.text(
+            header.left_top() + Vec2::new(8.0, 6.0),
+            Align2::LEFT_TOP,
+            name,
+            FontId::proportional(11.5),
+            Color32::from_gray(200),
+        );
+
+        // Toggle icons along the bottom of the header.
+        let track = &timeline.tracks(row.kind)[row.track];
+        let mut icons: Vec<(&str, bool, u8)> = Vec::new();
+        if row.kind == TrackKind::Video {
+            icons.push((if track.hidden { "🚫" } else { "👁" }, track.hidden, 0));
+        }
+        icons.push((if track.muted { "🔇" } else { "🔊" }, track.muted, 1));
+        icons.push((if track.locked { "🔒" } else { "🔓" }, track.locked, 2));
+        let mut x = header.left() + 6.0;
+        for (icon, active, what) in icons {
+            let r =
+                Rect::from_min_size(Pos2::new(x, header.bottom() - 22.0), Vec2::new(20.0, 18.0));
+            let id = ui
+                .scope_id()
+                .with(("track_toggle", row.kind, row.track, what));
+            let resp = ui.interact(r, id, Sense::click());
+            if resp.hovered() {
+                painter.rect_filled(r, 4.0, theme::bg(2));
+            }
+            let color = if active {
+                theme::accent()
+            } else {
+                Color32::from_gray(150)
+            };
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                icon,
+                FontId::proportional(11.0),
+                color,
+            );
+            if resp.clicked() {
+                history.record(timeline);
+                let t = &mut timeline.tracks_mut(row.kind)[row.track];
+                match what {
+                    0 => t.hidden = !t.hidden,
+                    1 => t.muted = !t.muted,
+                    _ => t.locked = !t.locked,
+                }
+            }
+            resp.on_hover_text(match what {
+                0 => "Show / hide track",
+                1 => "Mute track",
+                _ => "Lock track",
+            });
+            x += 24.0;
+        }
+    }
+
+    fn paint_ghost(
+        &self,
+        painter: &egui::Painter,
+        rows: &[Row],
+        kind: TrackKind,
+        track: usize,
+        x0: f32,
+        x1: f32,
+    ) {
+        let lane = match rows.iter().find(|r| r.kind == kind && r.track == track) {
+            Some(r) => r.rect.shrink2(Vec2::new(0.0, 2.0)),
+            None => {
+                // A new track: above the top video row, or below the last audio row.
+                let edge = if kind == TrackKind::Video {
+                    rows.first().map_or(0.0, |r| r.rect.top() - 16.0)
+                } else {
+                    rows.last().map_or(0.0, |r| r.rect.bottom() + 2.0)
+                };
+                Rect::from_min_size(Pos2::new(x0, edge), Vec2::new(1.0, 14.0))
+            }
+        };
+        let r = Rect::from_x_y_ranges(x0..=x1, lane.y_range());
+        painter.rect_filled(r, 6.0, theme::main().gamma_multiply(0.35));
+        painter.rect_stroke(
+            r,
+            6.0,
+            Stroke::new(2.0, theme::main_light()),
+            StrokeKind::Inside,
+        );
+    }
+
     fn paint_clip(
         &self,
         painter: &egui::Painter,
         r: Rect,
-        clip: &crate::model::Clip,
-        i: usize,
+        clip: &Clip,
+        kind: TrackKind,
         thumbs: &Thumbnails,
+        dim: bool,
     ) {
         let radius = 6.0;
-        let base = if clip.media.video.is_some() {
-            theme::main_dark()
+        let audio_row = kind == TrackKind::Audio;
+        let base = if audio_row {
+            theme::accent().gamma_multiply(0.35)
         } else {
-            theme::accent().gamma_multiply(0.55)
+            theme::main_dark()
         };
         painter.rect_filled(r, radius, base);
-        // Filmstrip: tile frames across the clip, each showing its source time.
-        if let Some(strip) = thumbs.get(clip.path()) {
-            let clipped = painter.with_clip_rect(r.shrink(1.0).intersect(painter.clip_rect()));
-            let tile_w = r.height() * 16.0 / 9.0;
-            let mut x = r.left();
-            while x < r.right() && x < painter.clip_rect().right() {
-                if x + tile_w >= painter.clip_rect().left() {
-                    let t = clip.src_in + ((x - r.left()) / self.zoom) as f64;
-                    if let Some(tex) = strip.at(t.min(clip.src_out)) {
-                        let tile = Rect::from_min_size(
-                            Pos2::new(x, r.top()),
-                            Vec2::new(tile_w, r.height()),
-                        );
-                        clipped.image(
-                            tex.id(),
-                            tile,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+        let clipped = painter.with_clip_rect(r.shrink(1.0).intersect(painter.clip_rect()));
+        if !audio_row {
+            // Filmstrip: tile frames across the clip, each showing its source time.
+            if let Some(strip) = thumbs.get(clip.path()) {
+                let tile_w = r.height() * 16.0 / 9.0;
+                let mut x = r.left();
+                while x < r.right() && x < painter.clip_rect().right() {
+                    if x + tile_w >= painter.clip_rect().left() {
+                        let t = clip.src_in + ((x - r.left()) / self.zoom) as f64;
+                        if let Some(tex) = strip.at(t.min(clip.src_out)) {
+                            let tile = Rect::from_min_size(
+                                Pos2::new(x, r.top()),
+                                Vec2::new(tile_w, r.height()),
+                            );
+                            clipped.image(
+                                tex.id(),
+                                tile,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
                     }
+                    x += tile_w;
                 }
-                x += tile_w;
+            }
+        }
+        if audio_row || clip.media.video.is_none() {
+            if let Some(peaks) = thumbs.peaks(clip.path()) {
+                let wave = Rect::from_min_max(
+                    Pos2::new(r.left(), r.top() + 18.0),
+                    Pos2::new(r.right(), r.bottom() - 2.0),
+                );
+                self.paint_wave(&clipped, wave, clip, peaks);
             }
         }
         // Name bar.
-        let bar = Rect::from_min_max(r.left_top(), Pos2::new(r.right(), r.top() + 18.0));
-        painter.with_clip_rect(r).rect_filled(
+        let bar = Rect::from_min_max(r.left_top(), Pos2::new(r.right(), r.top() + 17.0));
+        clipped.rect_filled(
             bar,
             egui::CornerRadius {
                 nw: radius as u8,
@@ -277,24 +650,46 @@ impl TimelineView {
                 sw: 0,
                 se: 0,
             },
-            Color32::from_black_alpha(150),
+            Color32::from_black_alpha(140),
         );
         let text_rect = bar.shrink2(Vec2::new(6.0, 0.0));
         if text_rect.width() > 16.0 {
+            let muted = if clip.audio_muted && !audio_row {
+                "🔇 "
+            } else {
+                ""
+            };
             let label = format!(
-                "{}  ·  {}",
+                "{muted}{}  ·  {}",
                 clip.media.file_name(),
                 crate::probe::format_duration(clip.duration())
             );
-            painter.with_clip_rect(text_rect).text(
-                text_rect.left_center(),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(11.0),
-                Color32::WHITE,
-            );
+            painter
+                .with_clip_rect(text_rect.intersect(painter.clip_rect()))
+                .text(
+                    text_rect.left_center(),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(11.0),
+                    Color32::WHITE,
+                );
         }
-        let (w, c) = if self.selected == Some(i) {
+        // Fade ramps.
+        for (fade, left) in [(clip.fade_in, true), (clip.fade_out, false)] {
+            if fade > 0.0 {
+                let w = (fade as f32 * self.zoom).min(r.width());
+                let (a, b) = if left {
+                    (r.left_bottom(), Pos2::new(r.left() + w, r.top()))
+                } else {
+                    (Pos2::new(r.right() - w, r.top()), r.right_bottom())
+                };
+                clipped.line_segment([a, b], Stroke::new(1.5, Color32::from_white_alpha(200)));
+            }
+        }
+        if dim {
+            painter.rect_filled(r, radius, Color32::from_black_alpha(140));
+        }
+        let (w, c) = if self.selected == Some(clip.id) {
             (2.0, theme::main_light())
         } else {
             (1.0, Color32::from_black_alpha(120))
@@ -302,10 +697,40 @@ impl TimelineView {
         painter.rect_stroke(r, radius, Stroke::new(w, c), StrokeKind::Inside);
     }
 
+    fn paint_wave(&self, painter: &egui::Painter, r: Rect, clip: &Clip, peaks: &[u8]) {
+        let mid = r.center().y;
+        let half = r.height() / 2.0;
+        let color = theme::accent().gamma_multiply(0.9);
+        let x0 = r.left().max(painter.clip_rect().left());
+        let x1 = r.right().min(painter.clip_rect().right());
+        let mut x = x0;
+        while x < x1 {
+            let t0 = clip.src_in + ((x - r.left()) / self.zoom) as f64;
+            let t1 = clip.src_in + ((x + 2.0 - r.left()) / self.zoom) as f64;
+            let i0 = (t0 * PEAKS_PER_SECOND) as usize;
+            let i1 = ((t1 * PEAKS_PER_SECOND) as usize)
+                .max(i0 + 1)
+                .min(peaks.len());
+            let peak = peaks
+                .get(i0..i1)
+                .and_then(|s| s.iter().max())
+                .copied()
+                .unwrap_or(0);
+            // Square root makes quiet audio visible, roughly like a loudness scale.
+            let level = (peak as f32 / 255.0 * clip.volume).sqrt().min(1.0);
+            let h = (level * half).max(0.5);
+            painter.line_segment(
+                [Pos2::new(x, mid - h), Pos2::new(x, mid + h)],
+                Stroke::new(1.5, color),
+            );
+            x += 2.0;
+        }
+    }
+
     fn paint_ruler(
         &self,
         painter: &egui::Painter,
-        rect: Rect,
+        area: Rect,
         x_of: impl Fn(f64) -> f32,
         until: f64,
     ) {
@@ -318,23 +743,22 @@ impl TimelineView {
             .into_iter()
             .find(|s| (*s as f32) * self.zoom >= 80.0)
             .unwrap_or(3600.0);
-        let first = (self.offset / step).floor() * step;
-        let mut t = first;
+        let mut t = (self.offset / step).floor() * step;
         while t <= until + step {
             let x = x_of(t);
-            if x > rect.right() {
+            if x > area.right() {
                 break;
             }
-            if x >= rect.left() - 1.0 {
+            if x >= area.left() - 1.0 {
                 painter.line_segment(
                     [
-                        Pos2::new(x, rect.top() + RULER_H - 8.0),
-                        Pos2::new(x, rect.top() + RULER_H),
+                        Pos2::new(x, area.top() + RULER_H - 8.0),
+                        Pos2::new(x, area.top() + RULER_H),
                     ],
                     Stroke::new(1.0, Color32::from_gray(110)),
                 );
                 painter.text(
-                    Pos2::new(x + 3.0, rect.top() + 3.0),
+                    Pos2::new(x + 3.0, area.top() + 3.0),
                     Align2::LEFT_TOP,
                     ruler_label(t, step),
                     FontId::proportional(10.5),
@@ -346,6 +770,38 @@ impl TimelineView {
     }
 }
 
+/// The track of `kind` under height `y`. Above the top video row (or below
+/// the last audio row) means "a new track".
+fn row_for(rows: &[Row], kind: TrackKind, y: f32, timeline: &Timeline) -> usize {
+    let same: Vec<&Row> = rows.iter().filter(|r| r.kind == kind).collect();
+    if let Some(r) = same.iter().find(|r| {
+        r.rect
+            .expand2(Vec2::new(0.0, ROW_GAP))
+            .y_range()
+            .contains(y)
+    }) {
+        return r.track;
+    }
+    let n = timeline.tracks(kind).len();
+    match kind {
+        TrackKind::Video if same.first().is_some_and(|r| y < r.rect.top()) => n,
+        TrackKind::Audio if same.last().is_some_and(|r| y > r.rect.bottom()) => n,
+        // Pointer over the other kind's rows: nearest row of this kind.
+        TrackKind::Video => 0,
+        TrackKind::Audio => 0,
+    }
+}
+
+fn snap(t: f64, edges: &[f64], playhead: f64, zoom: f32) -> Option<f64> {
+    let limit = (SNAP_PX / zoom) as f64;
+    edges
+        .iter()
+        .copied()
+        .chain(std::iter::once(playhead))
+        .filter(|e| (e - t).abs() < limit)
+        .min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
+}
+
 fn ruler_label(t: f64, step: f64) -> String {
     let m = (t / 60.0) as u64;
     let s = t % 60.0;
@@ -353,5 +809,36 @@ fn ruler_label(t: f64, step: f64) -> String {
         format!("{m}:{s:04.1}")
     } else {
         format!("{m}:{:02}", s.round() as u64)
+    }
+}
+
+/// Height the timeline needs to show every track.
+pub fn rows_height(timeline: &Timeline) -> f32 {
+    RULER_H
+        + timeline.video.len() as f32 * (VIDEO_H + ROW_GAP)
+        + timeline.audio.len() as f32 * (AUDIO_H + ROW_GAP)
+        + 20.0 // room to drop onto a new track
+        + 8.0
+}
+
+/// Media bin tiles call this to let their media be dragged onto the timeline.
+pub fn set_drag_payload(resp: &egui::Response, media: &Arc<MediaInfo>) {
+    resp.dnd_set_drag_payload(media.clone());
+}
+
+/// Resolves the selected clip id to its address.
+pub fn selected_ref(view: &TimelineView, timeline: &Timeline) -> Option<ClipRef> {
+    view.selected.and_then(|id| timeline.find(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapping_prefers_the_closest_edge() {
+        assert_eq!(snap(10.03, &[0.0, 10.0, 10.1], 50.0, 100.0), Some(10.0));
+        assert_eq!(snap(10.5, &[0.0, 10.0], 50.0, 100.0), None);
+        assert_eq!(snap(49.99, &[0.0], 50.0, 100.0), Some(50.0));
     }
 }

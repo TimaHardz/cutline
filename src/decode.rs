@@ -1,7 +1,7 @@
 //! Sequential readers for one source file: video frames as RGBA, audio as
 //! interleaved stereo f32. Used by the preview; the exporter uses the FFmpeg CLI.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ffmpeg::format::{sample::Type as SampleType, Pixel, Sample};
 use ffmpeg::software::{resampling, scaling};
@@ -58,8 +58,10 @@ pub struct RgbaFrame {
     pub pixels: Vec<u8>,
 }
 
+/// Source size and format plus output size: a scaler is reused while these match.
+type ScalerKey = (u32, u32, Pixel, u32, u32);
+
 pub struct VideoReader {
-    pub path: PathBuf,
     input: ffmpeg::format::context::Input,
     index: usize,
     decoder: ffmpeg::decoder::Video,
@@ -67,7 +69,7 @@ pub struct VideoReader {
     start: f64,
     pub fps: f64,
     still: bool,
-    scaler: Option<(u32, u32, Pixel, scaling::Context)>,
+    scaler: Option<(ScalerKey, scaling::Context)>,
     out_size: (u32, u32),
     last: Option<(f64, ffmpeg::frame::Video)>,
     eof: bool,
@@ -95,7 +97,6 @@ impl VideoReader {
             ((h as f64 * scale) as u32).max(2) & !1,
         );
         Ok(Self {
-            path: path.to_path_buf(),
             input,
             index,
             decoder,
@@ -188,25 +189,36 @@ impl VideoReader {
         self.last.as_ref().map(|(t, _)| *t)
     }
 
-    /// Converts the current frame to RGBA.
+    /// Converts the current frame to RGBA at the reader's preview size.
     pub fn rgba(&mut self) -> Option<RgbaFrame> {
+        let (w, h) = self.out_size;
+        self.rgba_sized(w, h)
+    }
+
+    /// Converts the current frame to RGBA at `w`×`h`.
+    pub fn rgba_sized(&mut self, w: u32, h: u32) -> Option<RgbaFrame> {
         let (_, frame) = self.last.as_ref()?;
-        let (fw, fh, fmt) = (frame.width(), frame.height(), frame.format());
-        let stale = !matches!(&self.scaler, Some((w, h, f, _)) if (*w, *h, *f) == (fw, fh, fmt));
-        if stale {
+        let key = (
+            frame.width(),
+            frame.height(),
+            frame.format(),
+            w.max(2),
+            h.max(2),
+        );
+        if !matches!(&self.scaler, Some((k, _)) if *k == key) {
             let ctx = scaling::Context::get(
-                fmt,
-                fw,
-                fh,
+                key.2,
+                key.0,
+                key.1,
                 Pixel::RGBA,
-                self.out_size.0,
-                self.out_size.1,
+                key.3,
+                key.4,
                 scaling::Flags::BILINEAR,
             )
             .ok()?;
-            self.scaler = Some((fw, fh, fmt, ctx));
+            self.scaler = Some((key, ctx));
         }
-        let (_, _, _, scaler) = self.scaler.as_mut()?;
+        let (_, scaler) = self.scaler.as_mut()?;
         let mut out = ffmpeg::frame::Video::empty();
         scaler.run(frame, &mut out).ok()?;
         let (w, h) = (out.width() as usize, out.height() as usize);

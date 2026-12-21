@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use crate::model::Track;
+use crate::model::{Clip, Timeline};
 
 /// MP4 container overhead, measured at about 0.5–1%.
 pub const MP4_OVERHEAD: f64 = 0.008;
@@ -63,11 +63,16 @@ pub struct Settings {
     pub audio_kbps: u32,
 }
 
-/// Output size for a canvas scaled to `height`, both rounded to even numbers.
-pub fn output_size(canvas: (u32, u32), height: u32) -> (u32, u32) {
-    let h = height.max(2) & !1;
-    let w = (canvas.0 as f64 * h as f64 / canvas.1.max(1) as f64).round() as u32;
-    (((w + 1) & !1).max(2), h)
+/// Output size for a canvas at resolution `short` ("1080p" = 1080 on the
+/// short side, so a 9:16 project at 1080p is 1080×1920). Both sides even.
+pub fn output_size(canvas: (u32, u32), short: u32) -> (u32, u32) {
+    let even = |v: f64| ((v.round() as u32 + 1) & !1).max(2);
+    let (cw, ch) = (canvas.0.max(1) as f64, canvas.1.max(1) as f64);
+    if cw >= ch {
+        (even(cw * short as f64 / ch), even(short as f64))
+    } else {
+        (even(short as f64), even(ch * short as f64 / cw))
+    }
 }
 
 /// Suggested video bitrate (kbps) for a resolution and frame rate: 8 Mbps at 1080p30.
@@ -168,17 +173,36 @@ pub fn available_encoders() -> Vec<Encoder> {
         .collect()
 }
 
+/// What gets exported: the timeline drawn onto a canvas.
+#[derive(Clone)]
+pub struct Job {
+    pub timeline: Timeline,
+    pub canvas: (u32, u32),
+    pub background: [u8; 3],
+}
+
+fn even(v: f32) -> i64 {
+    ((v.round() as i64 + 1) & !1).max(2)
+}
+
 /// Builds the FFmpeg arguments for one pass. `pass` is 0 for single-pass.
+///
+/// Every clip is its own input (seeked with -ss, so FFmpeg jumps straight to
+/// the cut). Video layers are cropped, scaled and overlaid onto a canvas at
+/// their timeline position, bottom track first; audio from every audible clip
+/// is delayed to its position and mixed.
 fn build_args(
-    track: &Track,
-    canvas: (u32, u32),
+    job: &Job,
     s: &Settings,
     video_kbps: u32,
     output: &Path,
     pass: u8,
     passlog: &Path,
 ) -> Vec<String> {
-    let (w, h) = output_size(canvas, s.height);
+    let timeline = &job.timeline;
+    let duration = timeline.duration();
+    let (cw, ch) = job.canvas;
+    let (ow, oh) = output_size(job.canvas, s.height);
     let fps = format!("{:.3}", s.fps);
     let mut args: Vec<String> = [
         "-hide_banner",
@@ -193,53 +217,122 @@ fn build_args(
     .map(String::from)
     .to_vec();
 
-    for clip in &track.clips {
+    // Inputs: visible video clips, then clips that only contribute audio.
+    let video: Vec<&Clip> = timeline
+        .video
+        .iter()
+        .filter(|t| !t.hidden)
+        .flat_map(|t| &t.clips)
+        .filter(|c| c.media.video.is_some())
+        .collect();
+    let audible: Vec<&Clip> = if pass == 1 {
+        vec![]
+    } else {
+        timeline.audible_clips().collect()
+    };
+    let mut inputs: Vec<&Clip> = video.clone();
+    for c in &audible {
+        if !inputs.iter().any(|i| i.id == c.id) {
+            inputs.push(c);
+        }
+    }
+    for clip in &inputs {
         let dur = format!("{:.6}", clip.duration());
         if clip.media.is_image() {
             args.extend(["-loop", "1", "-framerate", &fps, "-t", &dur].map(String::from));
         } else {
-            // Input seeking: jumps straight to the cut instead of decoding from 0.
             args.extend([
                 "-ss".into(),
                 format!("{:.6}", clip.src_in),
                 "-t".into(),
-                dur.clone(),
+                dur,
             ]);
         }
         args.extend(["-i".into(), clip.path().to_string_lossy().into_owned()]);
     }
+    let input_of = |c: &Clip| inputs.iter().position(|i| i.id == c.id).unwrap();
 
-    let mut graph = String::new();
-    let mut concat_inputs = String::new();
-    for (i, clip) in track.clips.iter().enumerate() {
-        // Fit inside the canvas, centred on black, at a constant frame rate.
-        graph += &format!(
-            "[{i}:v:0]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bicubic,\
-             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p[v{i}];"
-        );
-        if clip.media.audio.is_some() && pass != 1 {
-            graph += &format!(
-                "[{i}:a:0]aresample=48000:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo,\
-                 apad,atrim=duration={:.6}[a{i}];",
-                clip.duration()
+    let [r, g, b] = job.background;
+    let mut graph = format!("color=c=0x{r:02x}{g:02x}{b:02x}:s={cw}x{ch}:r={fps}:d={duration:.6},format=yuv420p[base0];");
+    for (k, clip) in video.iter().enumerate() {
+        let v = clip.media.video.as_ref().unwrap();
+        let i = input_of(clip);
+        let tr = &clip.transform;
+        let p = tr.placement((v.width, v.height), job.canvas);
+        let [l, t, rr, bb] = tr.crop;
+        let (vw, vh) = (even(p.visible[2]), even(p.visible[3]));
+        let mut f = format!("[{i}:v:0]");
+        if tr.flip_h {
+            f += "hflip,";
+        }
+        if tr.flip_v {
+            f += "vflip,";
+        }
+        if tr.crop != [0.0; 4] {
+            // After flipping, the crop sides swap too.
+            let (cl, ct) = (
+                if tr.flip_h { rr } else { l },
+                if tr.flip_v { bb } else { t },
             );
-        } else if pass != 1 {
-            graph += &format!(
-                "anullsrc=r=48000:cl=stereo,atrim=duration={:.6}[a{i}];",
-                clip.duration()
+            f += &format!(
+                "crop=w=iw*{:.6}:h=ih*{:.6}:x=iw*{cl:.6}:y=ih*{ct:.6},",
+                (1.0 - l - rr).max(0.01),
+                (1.0 - t - bb).max(0.01)
             );
         }
-        concat_inputs += &if pass == 1 {
-            format!("[v{i}]")
-        } else {
-            format!("[v{i}][a{i}]")
-        };
+        f += &format!("scale={vw}:{vh}:flags=bicubic,setsar=1,fps={fps},format=yuva420p,");
+        if tr.opacity < 0.999 {
+            f += &format!("colorchannelmixer=aa={:.4},", tr.opacity.clamp(0.0, 1.0));
+        }
+        f += &format!("setpts=PTS-STARTPTS+{:.6}/TB[v{k}];", clip.start);
+        graph += &f;
+        graph += &format!(
+            "[base{k}][v{k}]overlay=x={}:y={}:eof_action=pass:enable='between(t,{:.6},{:.6})'[base{}];",
+            p.visible[0].round() as i64,
+            p.visible[1].round() as i64,
+            clip.start,
+            clip.end(),
+            k + 1
+        );
     }
-    let n = track.clips.len();
-    if pass == 1 {
-        graph += &format!("{concat_inputs}concat=n={n}:v=1:a=0[vout]");
-    } else {
-        graph += &format!("{concat_inputs}concat=n={n}:v=1:a=1[vout][aout]");
+    let last = video.len();
+    graph += &format!(
+        "[base{last}]scale={ow}:{oh}:flags=bicubic,setsar=1,fps={fps},format=yuv420p[vout]"
+    );
+
+    if pass != 1 {
+        let mut labels = String::new();
+        for (j, clip) in audible.iter().enumerate() {
+            let i = input_of(clip);
+            let delay = (clip.start * 1000.0).round() as i64;
+            let mut f = format!(
+                "[{i}:a:0]aresample=48000:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration={:.6},volume={:.4}",
+                clip.duration(),
+                clip.volume
+            );
+            if clip.fade_in > 0.0 {
+                f += &format!(",afade=t=in:st=0:d={:.4}", clip.fade_in);
+            }
+            if clip.fade_out > 0.0 {
+                f += &format!(
+                    ",afade=t=out:st={:.4}:d={:.4}",
+                    (clip.duration() - clip.fade_out).max(0.0),
+                    clip.fade_out
+                );
+            }
+            f += &format!(",adelay={delay}:all=1[a{j}];");
+            graph += ";";
+            graph += f.trim_end_matches(';');
+            labels += &format!("[a{j}]");
+        }
+        if audible.is_empty() {
+            graph += &format!(";anullsrc=r=48000:cl=stereo,atrim=duration={duration:.6}[aout]");
+        } else {
+            graph += &format!(
+                ";{labels}amix=inputs={}:normalize=0:duration=longest,apad,atrim=duration={duration:.6}[aout]",
+                audible.len()
+            );
+        }
     }
     args.extend([
         "-filter_complex".into(),
@@ -287,8 +380,8 @@ fn build_args(
     if s.encoder == Encoder::AmfHevc {
         args.extend(["-tag:v", "hvc1"].map(String::from)); // plays in QuickTime/iOS too
     }
-    args.extend(["-pix_fmt", "yuv420p", "-r"].map(String::from));
-    args.push(fps);
+    args.extend(["-pix_fmt", "yuv420p", "-t"].map(String::from));
+    args.push(format!("{duration:.6}"));
 
     if pass == 1 {
         args.extend(["-an", "-f", "null"].map(String::from));
@@ -322,8 +415,7 @@ impl ExportJob {
 
 /// Starts an export on a background thread; progress arrives on `tx`.
 pub fn start(
-    track: Track,
-    canvas: (u32, u32),
+    job: Job,
     settings: Settings,
     output: PathBuf,
     tx: Sender<Progress>,
@@ -331,14 +423,12 @@ pub fn start(
 ) -> ExportJob {
     let cancel = Arc::new(AtomicBool::new(false));
     let child = Arc::new(Mutex::new(None));
-    let job = ExportJob {
+    let handle = ExportJob {
         cancel: cancel.clone(),
         child: child.clone(),
     };
     std::thread::spawn(move || {
-        let result = run(
-            &track, canvas, &settings, &output, &tx, &repaint, &cancel, &child,
-        );
+        let result = run(&job, &settings, &output, &tx, &repaint, &cancel, &child);
         let msg = match result {
             _ if cancel.load(Ordering::SeqCst) => {
                 let _ = std::fs::remove_file(&output);
@@ -353,13 +443,12 @@ pub fn start(
         let _ = tx.send(msg);
         repaint.request_repaint();
     });
-    job
+    handle
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(
-    track: &Track,
-    canvas: (u32, u32),
+    job: &Job,
     s: &Settings,
     output: &Path,
     tx: &Sender<Progress>,
@@ -367,10 +456,10 @@ fn run(
     cancel: &AtomicBool,
     child_slot: &Mutex<Option<Child>>,
 ) -> Result<(), String> {
-    if track.clips.is_empty() {
+    if job.timeline.is_empty() {
         return Err("The timeline is empty.".into());
     }
-    let duration = track.duration();
+    let duration = job.timeline.duration();
     let video_kbps = s
         .video_kbps(duration)
         .ok_or("Target size is too small for this length. Raise it or lower the audio bitrate.")?
@@ -386,7 +475,7 @@ fn run(
         if cancel.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
-        let args = build_args(track, canvas, s, video_kbps, output, pass, &passlog);
+        let args = build_args(job, s, video_kbps, output, pass, &passlog);
         let mut child = command(&ffmpeg_path())
             .args(&args)
             .stdin(Stdio::null())
@@ -446,7 +535,6 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Clip;
     use crate::probe;
 
     #[test]
@@ -467,7 +555,7 @@ mod tests {
     #[test]
     fn output_sizes_are_even() {
         assert_eq!(output_size((2560, 1440), 1080), (1920, 1080));
-        assert_eq!(output_size((1080, 1920), 1080), (608, 1080));
+        assert_eq!(output_size((1080, 1920), 1080), (1080, 1920));
         assert_eq!(output_size((1920, 1080), 720), (1280, 720));
         assert_eq!(output_size((1920, 1080), 2160), (3840, 2160));
     }
@@ -511,14 +599,31 @@ mod tests {
         }
         ffmpeg_next::init().unwrap();
         let media = std::sync::Arc::new(probe::probe(&src).unwrap());
-        let mut track = Track::default();
-        let mut a = Clip::new(media.clone());
-        a.src_in = 1.0;
-        a.src_out = 4.0;
-        let mut b = Clip::new(media);
-        b.src_in = 6.0;
-        b.src_out = 11.0;
-        track.clips = vec![a, b];
+        // Two cuts on the main track, plus a half-size overlay of the same file
+        // in the top-right corner for 2 s, to exercise layering and mixing.
+        let mut timeline = Timeline::default();
+        timeline.append(media.clone());
+        timeline.append(media.clone());
+        timeline.video[0].clips[0].src_in = 1.0;
+        timeline.video[0].clips[0].src_out = 4.0;
+        timeline.video[0].clips[1].src_in = 6.0;
+        timeline.video[0].clips[1].src_out = 11.0;
+        timeline.normalize();
+        let id = timeline.insert(media, crate::model::TrackKind::Video, 1, 2.0);
+        let r = timeline.find(id).unwrap();
+        let pip = timeline.get_mut(r).unwrap();
+        pip.src_out = 2.0;
+        pip.transform.scale = 0.5;
+        pip.transform.x = 0.25;
+        pip.transform.y = -0.25;
+        pip.transform.crop = [0.1, 0.0, 0.0, 0.0];
+        pip.volume = 0.5;
+        pip.fade_in = 0.5;
+        let job = Job {
+            timeline,
+            canvas: (640, 360),
+            background: [0, 0, 0],
+        };
 
         let settings = Settings {
             height: 360,
@@ -533,8 +638,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let slot = Mutex::new(None);
         run(
-            &track,
-            (640, 360),
+            &job,
             &settings,
             &out,
             &tx,

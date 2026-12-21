@@ -8,6 +8,7 @@ mod layout;
 mod model;
 mod player;
 mod probe;
+mod project;
 mod theme;
 mod thumbs;
 mod timeline;

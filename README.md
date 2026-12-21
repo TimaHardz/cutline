@@ -7,9 +7,16 @@ A fast desktop video editor for Windows, written in Rust with egui and FFmpeg.
 1. Download the latest `Cutline-…-windows-x64.zip` from [Releases](../../releases/latest).
 2. Unzip it anywhere and run `Cutline.exe`.
 
-The app checks for new versions on startup and updates itself with one click.
+The app checks for new versions on startup and updates itself automatically.
 
 ## Status
+
+v0.4: layers. Overlay video tracks (picture-in-picture) and extra audio tracks, drag media
+from the bin onto any track, track hide/mute/lock. Move, resize, crop, flip and fade clips in
+the inspector, or drag them and scroll to resize in the preview. Canvas presets (16:9, 9:16,
+1:1, 4:5, 4:3, 21:9) with a background colour. Audio waveforms, volume, fades and detach
+audio. Projects save as `.cutline` files, missing media can be relinked from a folder, and
+unsaved work is autosaved every 30 s and offered back after a crash.
 
 v0.3: new layout with thumbnails, filmstrip timeline, inspector and app icon.
 
@@ -17,10 +24,11 @@ v0.2: timeline with split, trim and delete; real-time preview with audio; undo/r
 MP4 export (x264 or AMD GPU) with a live file size estimate and target-size mode.
 
 Shortcuts: Space or K play/pause, L play, J back 5 s, S split, Delete remove clip,
-←/→ one frame (Shift: 1 s), Home/End, Ctrl+Z / Ctrl+Y, Ctrl+E export.
+Ctrl+D detach audio, ←/→ one frame (Shift: 1 s), Home/End, Ctrl+Z / Ctrl+Y,
+Ctrl+S save, Ctrl+Shift+S save as, Ctrl+O open, Ctrl+E export.
 Ctrl+mouse wheel zooms the timeline. Drag a clip's edge to trim it.
 
-Next: multiple tracks, crop and transform, audio mixing, project save/load.
+Next: full export options (GIF, presets, queue, sample-based size estimates).
 
 ## Building
 

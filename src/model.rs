@@ -1,24 +1,131 @@
-//! The project: imported media and a single magnetic track of clips.
+//! The project timeline: video tracks (index 0 is the main track, higher
+//! indices draw on top) and audio tracks.
 //!
-//! Clips sit back to back, so a clip's timeline position is the sum of the
-//! clips before it. Splitting, trimming and deleting keep the track gap-free
-//! (ripple behaviour), like the main track in CapCut.
+//! The main track is magnetic like CapCut's: its clips always sit back to
+//! back, so deleting or trimming closes the gap. Clips on other tracks keep
+//! their own start time, so they can sit anywhere, with gaps.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 
 use crate::probe::MediaInfo;
 
 /// How long an image clip lasts when first added.
 pub const IMAGE_CLIP_SECONDS: f64 = 5.0;
 
-#[derive(Debug, Clone, PartialEq)]
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn new_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Ensures ids loaded from a project file are never handed out again.
+pub fn bump_ids_past(id: u64) {
+    NEXT_ID.fetch_max(id + 1, Ordering::Relaxed);
+}
+
+/// Placement of a clip on the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Transform {
+    /// Centre offset as a fraction of canvas width/height (0 = centred).
+    pub x: f32,
+    pub y: f32,
+    /// 1.0 = fit inside the canvas.
+    pub scale: f32,
+    pub opacity: f32,
+    /// Crop from each side as a fraction of the source: left, top, right, bottom.
+    pub crop: [f32; 4],
+    pub flip_h: bool,
+    pub flip_v: bool,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+            opacity: 1.0,
+            crop: [0.0; 4],
+            flip_h: false,
+            flip_v: false,
+        }
+    }
+}
+
+/// Where a layer lands on the canvas, in canvas pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Placement {
+    /// Rectangle the whole (uncropped) source would cover: x, y, w, h.
+    pub full: [f32; 4],
+    /// Visible rectangle after cropping.
+    pub visible: [f32; 4],
+}
+
+impl Transform {
+    pub fn placement(&self, src: (u32, u32), canvas: (u32, u32)) -> Placement {
+        let (sw, sh) = (src.0.max(1) as f32, src.1.max(1) as f32);
+        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+        let [l, t, r, b] = self.crop;
+        let vis_w = sw * (1.0 - l - r).max(0.01);
+        let vis_h = sh * (1.0 - t - b).max(0.01);
+        // "Fit" uses the cropped size, so cropping zooms in like CapCut.
+        let fit = (cw / vis_w).min(ch / vis_h) * self.scale;
+        let (fw, fh) = (sw * fit, sh * fit);
+        let (vw, vh) = (vis_w * fit, vis_h * fit);
+        let vx = cw / 2.0 + self.x * cw - vw / 2.0;
+        let vy = ch / 2.0 + self.y * ch - vh / 2.0;
+        // Flipping mirrors which side the crop comes from.
+        let fx = vx - fw * if self.flip_h { r } else { l };
+        let fy = vy - fh * if self.flip_v { b } else { t };
+        Placement {
+            full: [fx, fy, fw, fh],
+            visible: [vx, vy, vw, vh],
+        }
+    }
+
+    /// Scale that makes the clip cover the whole canvas.
+    pub fn fill_scale(&self, src: (u32, u32), canvas: (u32, u32)) -> f32 {
+        let [l, t, r, b] = self.crop;
+        let vis_w = src.0 as f32 * (1.0 - l - r).max(0.01);
+        let vis_h = src.1 as f32 * (1.0 - t - b).max(0.01);
+        let fit = (canvas.0 as f32 / vis_w).min(canvas.1 as f32 / vis_h);
+        let fill = (canvas.0 as f32 / vis_w).max(canvas.1 as f32 / vis_h);
+        fill / fit
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
+    pub id: u64,
+    /// Filled in after loading; the file stores only `path`.
+    #[serde(skip)]
     pub media: Arc<MediaInfo>,
-    /// Start of the used range in the source file, seconds.
+    pub path: PathBuf,
+    /// Timeline time where the clip starts.
+    pub start: f64,
+    /// Used range of the source file, seconds.
     pub src_in: f64,
-    /// End of the used range in the source file, seconds.
     pub src_out: f64,
+    #[serde(default)]
+    pub transform: Transform,
+    #[serde(default = "one")]
+    pub volume: f32,
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    /// Video clip whose audio was detached (or muted).
+    #[serde(default)]
+    pub audio_muted: bool,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 impl Clip {
@@ -29,9 +136,17 @@ impl Clip {
             media.duration_s
         };
         Self {
+            id: new_id(),
+            path: media.path.clone(),
             media,
+            start: 0.0,
             src_in: 0.0,
             src_out: out,
+            transform: Transform::default(),
+            volume: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            audio_muted: false,
         }
     }
 
@@ -39,11 +154,22 @@ impl Clip {
         self.src_out - self.src_in
     }
 
-    pub fn path(&self) -> &PathBuf {
-        &self.media.path
+    pub fn end(&self) -> f64 {
+        self.start + self.duration()
     }
 
-    /// Longest this clip can be on the right (images can stretch freely).
+    pub fn path(&self) -> &PathBuf {
+        &self.path
+    }
+
+    pub fn contains(&self, t: f64) -> bool {
+        t >= self.start && t < self.end()
+    }
+
+    pub fn src_at(&self, t: f64) -> f64 {
+        self.src_in + (t - self.start)
+    }
+
     fn max_src_out(&self) -> f64 {
         if self.media.is_image() {
             f64::MAX
@@ -51,130 +177,483 @@ impl Clip {
             self.media.duration_s
         }
     }
+
+    pub fn has_audio(&self) -> bool {
+        self.media.audio.is_some() && !self.audio_muted
+    }
+
+    /// Audio gain at timeline time `t`, with fades.
+    pub fn gain_at(&self, t: f64) -> f32 {
+        let mut g = self.volume;
+        if self.fade_in > 0.0 {
+            g *= ((t - self.start) / self.fade_in).clamp(0.0, 1.0) as f32;
+        }
+        if self.fade_out > 0.0 {
+            g *= ((self.end() - t) / self.fade_out).clamp(0.0, 1.0) as f32;
+        }
+        g
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TrackKind {
+    Video,
+    Audio,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Track {
+    pub id: u64,
+    pub kind: TrackKind,
+    /// Sorted by start, never overlapping.
     pub clips: Vec<Clip>,
-}
-
-/// Where a timeline time falls inside the track.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Hit {
-    pub index: usize,
-    /// Timeline time where this clip starts.
-    pub clip_start: f64,
-    /// Matching time inside the source file.
-    pub src_time: f64,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub locked: bool,
 }
 
 impl Track {
+    pub fn new(kind: TrackKind) -> Self {
+        Self {
+            id: new_id(),
+            kind,
+            clips: Vec::new(),
+            muted: false,
+            hidden: false,
+            locked: false,
+        }
+    }
+
+    pub fn end(&self) -> f64 {
+        self.clips.iter().map(Clip::end).fold(0.0, f64::max)
+    }
+
+    pub fn clip_at(&self, t: f64) -> Option<usize> {
+        self.clips.iter().position(|c| c.contains(t))
+    }
+
+    /// True if `[start, end)` is free, ignoring clip `except`.
+    pub fn is_free(&self, start: f64, end: f64, except: Option<u64>) -> bool {
+        const EPS: f64 = 1e-6;
+        self.clips
+            .iter()
+            .filter(|c| Some(c.id) != except)
+            .all(|c| end <= c.start + EPS || start >= c.end() - EPS)
+    }
+
+    fn sort(&mut self) {
+        self.clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+    }
+
+    /// Back-to-back layout for the magnetic main track.
+    fn compact(&mut self) {
+        let mut t = 0.0;
+        for c in &mut self.clips {
+            c.start = t;
+            t += c.duration();
+        }
+    }
+}
+
+/// Address of a clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClipRef {
+    pub kind: TrackKind,
+    pub track: usize,
+    pub clip: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Timeline {
+    /// Index 0 is the main (magnetic) track; higher tracks draw on top.
+    pub video: Vec<Track>,
+    pub audio: Vec<Track>,
+}
+
+impl Default for Timeline {
+    fn default() -> Self {
+        Self {
+            video: vec![Track::new(TrackKind::Video)],
+            audio: vec![Track::new(TrackKind::Audio)],
+        }
+    }
+}
+
+impl Timeline {
+    pub fn tracks(&self, kind: TrackKind) -> &Vec<Track> {
+        match kind {
+            TrackKind::Video => &self.video,
+            TrackKind::Audio => &self.audio,
+        }
+    }
+
+    pub fn tracks_mut(&mut self, kind: TrackKind) -> &mut Vec<Track> {
+        match kind {
+            TrackKind::Video => &mut self.video,
+            TrackKind::Audio => &mut self.audio,
+        }
+    }
+
     pub fn duration(&self) -> f64 {
-        self.clips.iter().map(Clip::duration).sum()
+        self.video
+            .iter()
+            .chain(&self.audio)
+            .map(Track::end)
+            .fold(0.0, f64::max)
     }
 
-    pub fn clip_start(&self, index: usize) -> f64 {
-        self.clips[..index].iter().map(Clip::duration).sum()
+    pub fn is_empty(&self) -> bool {
+        self.video
+            .iter()
+            .chain(&self.audio)
+            .all(|t| t.clips.is_empty())
     }
 
-    /// The clip under timeline time `t` (end-exclusive).
-    pub fn hit(&self, t: f64) -> Option<Hit> {
-        let mut start = 0.0;
-        for (index, clip) in self.clips.iter().enumerate() {
-            let end = start + clip.duration();
-            if t >= start && t < end {
-                return Some(Hit {
-                    index,
-                    clip_start: start,
-                    src_time: clip.src_in + (t - start),
-                });
+    pub fn clip_count(&self) -> usize {
+        self.video
+            .iter()
+            .chain(&self.audio)
+            .map(|t| t.clips.len())
+            .sum()
+    }
+
+    pub fn all_clips(&self) -> impl Iterator<Item = &Clip> {
+        self.video.iter().chain(&self.audio).flat_map(|t| &t.clips)
+    }
+
+    pub fn all_clips_mut(&mut self) -> impl Iterator<Item = &mut Clip> {
+        self.video
+            .iter_mut()
+            .chain(self.audio.iter_mut())
+            .flat_map(|t| &mut t.clips)
+    }
+
+    pub fn get(&self, r: ClipRef) -> Option<&Clip> {
+        self.tracks(r.kind).get(r.track)?.clips.get(r.clip)
+    }
+
+    pub fn get_mut(&mut self, r: ClipRef) -> Option<&mut Clip> {
+        self.tracks_mut(r.kind)
+            .get_mut(r.track)?
+            .clips
+            .get_mut(r.clip)
+    }
+
+    pub fn find(&self, id: u64) -> Option<ClipRef> {
+        for kind in [TrackKind::Video, TrackKind::Audio] {
+            for (ti, t) in self.tracks(kind).iter().enumerate() {
+                if let Some(ci) = t.clips.iter().position(|c| c.id == id) {
+                    return Some(ClipRef {
+                        kind,
+                        track: ti,
+                        clip: ci,
+                    });
+                }
             }
-            start = end;
         }
         None
     }
 
-    /// Splits the clip under `t` in two. Returns false if `t` is not inside a clip
-    /// or is within `min_len` of a clip edge.
-    pub fn split(&mut self, t: f64, min_len: f64) -> bool {
-        let Some(hit) = self.hit(t) else { return false };
-        let clip = &self.clips[hit.index];
-        if hit.src_time - clip.src_in < min_len || clip.src_out - hit.src_time < min_len {
+    pub fn is_main(kind: TrackKind, track: usize) -> bool {
+        kind == TrackKind::Video && track == 0
+    }
+
+    /// Re-applies the track rules after an edit.
+    pub fn normalize(&mut self) {
+        if self.video.is_empty() {
+            self.video.push(Track::new(TrackKind::Video));
+        }
+        if self.audio.is_empty() {
+            self.audio.push(Track::new(TrackKind::Audio));
+        }
+        for t in self.video.iter_mut().chain(self.audio.iter_mut()) {
+            t.sort();
+        }
+        self.video[0].compact();
+    }
+
+    /// Visible video layers at time `t`, bottom to top.
+    pub fn video_layers_at(&self, t: f64) -> Vec<&Clip> {
+        self.video
+            .iter()
+            .filter(|tr| !tr.hidden)
+            .filter_map(|tr| tr.clips.iter().find(|c| c.contains(t)))
+            .filter(|c| c.media.video.is_some())
+            .collect()
+    }
+
+    /// Every clip that contributes sound, with its track's mute applied.
+    pub fn audible_clips(&self) -> impl Iterator<Item = &Clip> {
+        let video = self
+            .video
+            .iter()
+            .filter(|t| !t.muted)
+            .flat_map(|t| &t.clips);
+        let audio = self
+            .audio
+            .iter()
+            .filter(|t| !t.muted)
+            .flat_map(|t| &t.clips);
+        video.chain(audio).filter(|c| c.has_audio())
+    }
+
+    /// Adds media at the end of the main track (or the first audio track for sound files).
+    pub fn append(&mut self, media: Arc<MediaInfo>) -> u64 {
+        let mut clip = Clip::new(media);
+        let id = clip.id;
+        if clip.media.video.is_some() {
+            clip.start = self.video[0].end();
+            self.video[0].clips.push(clip);
+        } else {
+            clip.start = self.audio[0].end();
+            self.audio[0].clips.push(clip);
+        }
+        self.normalize();
+        id
+    }
+
+    /// Places media at `start` on a track. On the main track it is inserted
+    /// between the clips nearest that time; elsewhere it goes into the gap,
+    /// or onto a free track above if the spot is taken.
+    pub fn insert(
+        &mut self,
+        media: Arc<MediaInfo>,
+        kind: TrackKind,
+        track: usize,
+        start: f64,
+    ) -> u64 {
+        let mut clip = Clip::new(media);
+        let id = clip.id;
+        clip.start = start.max(0.0);
+        let (kind, track) = if clip.media.video.is_none() && kind == TrackKind::Video {
+            (TrackKind::Audio, 0)
+        } else {
+            (kind, track)
+        };
+        self.place(clip, kind, track);
+        id
+    }
+
+    fn place(&mut self, mut clip: Clip, kind: TrackKind, track: usize) {
+        let tracks = self.tracks_mut(kind);
+        let track = track.min(tracks.len());
+        if track == tracks.len() {
+            tracks.push(Track::new(kind));
+        }
+        if Self::is_main(kind, track) {
+            let main = &mut self.video[0];
+            // Insert before the first clip whose middle is after the drop point.
+            let pos = main
+                .clips
+                .iter()
+                .position(|c| c.start + c.duration() / 2.0 > clip.start)
+                .unwrap_or(main.clips.len());
+            clip.start = 0.0;
+            main.clips.insert(pos, clip);
+        } else {
+            let (s, e) = (clip.start, clip.end());
+            let tracks = self.tracks_mut(kind);
+            let first = if kind == TrackKind::Video { 1 } else { 0 };
+            let target = std::iter::once(track)
+                .chain(track + 1..tracks.len())
+                .filter(|&i| i >= first)
+                .find(|&i| tracks[i].is_free(s, e, Some(clip.id)));
+            let i = target.unwrap_or_else(|| {
+                tracks.push(Track::new(kind));
+                tracks.len() - 1
+            });
+            tracks[i].clips.push(clip);
+        }
+        self.normalize();
+    }
+
+    /// Moves a clip to `start` on track `to_track` (same kind). Returns the new address.
+    pub fn move_clip(&mut self, from: ClipRef, to_track: usize, start: f64) -> Option<ClipRef> {
+        let tracks = self.tracks_mut(from.kind);
+        let track = tracks.get_mut(from.track)?;
+        if from.clip >= track.clips.len() {
+            return None;
+        }
+        let mut clip = track.clips.remove(from.clip);
+        let id = clip.id;
+        clip.start = start.max(0.0);
+        self.normalize();
+        self.place(clip, from.kind, to_track);
+        self.drop_empty_tracks();
+        self.find(id)
+    }
+
+    /// Splits the clip at `t`. Returns false if `t` is within `min_len` of an edge.
+    pub fn split(&mut self, r: ClipRef, t: f64, min_len: f64) -> bool {
+        let Some(clip) = self.get(r) else {
+            return false;
+        };
+        if !clip.contains(t) || t - clip.start < min_len || clip.end() - t < min_len {
             return false;
         }
         let mut right = clip.clone();
-        right.src_in = hit.src_time;
-        self.clips[hit.index].src_out = hit.src_time;
-        self.clips.insert(hit.index + 1, right);
+        right.id = new_id();
+        right.src_in = clip.src_at(t);
+        right.start = t;
+        right.fade_in = 0.0;
+        let left = self.get_mut(r).unwrap();
+        left.src_out = left.src_at(t);
+        left.fade_out = 0.0;
+        self.tracks_mut(r.kind)[r.track]
+            .clips
+            .insert(r.clip + 1, right);
+        self.normalize();
         true
     }
 
-    /// Moves a clip's start in the source by `delta` seconds, clamped.
-    pub fn trim_start(&mut self, index: usize, new_src_in: f64, min_len: f64) {
-        let clip = &mut self.clips[index];
-        clip.src_in = new_src_in.clamp(0.0, clip.src_out - min_len);
-    }
-
-    pub fn trim_end(&mut self, index: usize, new_src_out: f64, min_len: f64) {
-        let clip = &mut self.clips[index];
-        let max = clip.max_src_out();
-        clip.src_out = new_src_out.clamp(clip.src_in + min_len, max);
-    }
-
-    pub fn remove(&mut self, index: usize) {
-        if index < self.clips.len() {
-            self.clips.remove(index);
+    /// Sets a clip's source in point. Off the main track this also moves its
+    /// start so the right edge stays put.
+    pub fn trim_start(&mut self, r: ClipRef, new_src_in: f64, min_len: f64) {
+        let main = Self::is_main(r.kind, r.track);
+        let prev_end = if main || r.clip == 0 {
+            0.0
+        } else {
+            self.tracks(r.kind)[r.track].clips[r.clip - 1].end()
+        };
+        let Some(c) = self.get_mut(r) else { return };
+        let mut src_in = new_src_in.clamp(0.0, c.src_out - min_len);
+        if !main {
+            // Don't grow into the previous clip (or before 0).
+            let earliest = c.src_in - (c.start - prev_end);
+            src_in = src_in.max(earliest);
+            c.start += src_in - c.src_in;
         }
+        c.src_in = src_in;
+        self.normalize();
+    }
+
+    pub fn trim_end(&mut self, r: ClipRef, new_src_out: f64, min_len: f64) {
+        let main = Self::is_main(r.kind, r.track);
+        let next_start = if main {
+            f64::MAX
+        } else {
+            self.tracks(r.kind)[r.track]
+                .clips
+                .get(r.clip + 1)
+                .map_or(f64::MAX, |n| n.start)
+        };
+        let Some(c) = self.get_mut(r) else { return };
+        let out = new_src_out.clamp(c.src_in + min_len, c.max_src_out());
+        c.src_out = out.min(c.src_in + (next_start - c.start));
+        self.normalize();
+    }
+
+    pub fn remove(&mut self, r: ClipRef) {
+        if let Some(t) = self.tracks_mut(r.kind).get_mut(r.track) {
+            if r.clip < t.clips.len() {
+                t.clips.remove(r.clip);
+            }
+        }
+        self.normalize();
+        self.drop_empty_tracks();
+    }
+
+    /// Puts a video clip's sound on its own audio track, muting it on the video.
+    pub fn detach_audio(&mut self, r: ClipRef) -> Option<u64> {
+        let clip = self.get(r)?.clone();
+        if r.kind != TrackKind::Video || !clip.has_audio() {
+            return None;
+        }
+        self.get_mut(r)?.audio_muted = true;
+        let mut audio = clip;
+        audio.id = new_id();
+        audio.transform = Transform::default();
+        let id = audio.id;
+        let (s, e) = (audio.start, audio.end());
+        let i = self
+            .audio
+            .iter()
+            .position(|t| t.is_free(s, e, None))
+            .unwrap_or_else(|| {
+                self.audio.push(Track::new(TrackKind::Audio));
+                self.audio.len() - 1
+            });
+        self.audio[i].clips.push(audio);
+        self.normalize();
+        Some(id)
+    }
+
+    /// Removes empty tracks from the top, keeping the main track and one audio track.
+    pub fn drop_empty_tracks(&mut self) {
+        while self.video.len() > 1 && self.video.last().is_some_and(|t| t.clips.is_empty()) {
+            self.video.pop();
+        }
+        while self.audio.len() > 1 && self.audio.last().is_some_and(|t| t.clips.is_empty()) {
+            self.audio.pop();
+        }
+    }
+
+    /// Timeline times of every clip edge, for snapping.
+    pub fn edges(&self, except: Option<u64>) -> Vec<f64> {
+        let mut out = vec![0.0];
+        for c in self.all_clips().filter(|c| Some(c.id) != except) {
+            out.push(c.start);
+            out.push(c.end());
+        }
+        out
     }
 }
 
-/// Unlimited undo/redo by snapshotting the track. Tracks are small (paths are
-/// shared through `Arc`), so a snapshot per edit is cheap.
+/// Unlimited undo/redo by snapshotting the timeline. Media is shared through
+/// `Arc`, so a snapshot is small.
 #[derive(Default)]
 pub struct History {
-    undo: Vec<Track>,
-    redo: Vec<Track>,
+    undo: Vec<Timeline>,
+    redo: Vec<Timeline>,
 }
 
 impl History {
-    /// Call before changing `track`.
-    pub fn record(&mut self, track: &Track) {
-        if self.undo.last() != Some(track) {
-            self.undo.push(track.clone());
+    /// Call before changing the timeline.
+    pub fn record(&mut self, t: &Timeline) {
+        if self.undo.last() != Some(t) {
+            self.undo.push(t.clone());
             self.redo.clear();
         }
     }
 
-    pub fn undo(&mut self, track: &mut Track) -> bool {
+    pub fn undo(&mut self, t: &mut Timeline) -> bool {
         match self.undo.pop() {
             Some(prev) => {
-                self.redo.push(std::mem::replace(track, prev));
+                self.redo.push(std::mem::replace(t, prev));
                 true
             }
             None => false,
         }
     }
 
-    pub fn redo(&mut self, track: &mut Track) -> bool {
+    pub fn redo(&mut self, t: &mut Timeline) -> bool {
         match self.redo.pop() {
             Some(next) => {
-                self.undo.push(std::mem::replace(track, next));
+                self.undo.push(std::mem::replace(t, next));
                 true
             }
             None => false,
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{MediaInfo, VideoInfo};
+    use crate::probe::{AudioInfo, MediaInfo, VideoInfo};
 
-    fn media(name: &str, dur: f64) -> Arc<MediaInfo> {
+    fn video(name: &str, dur: f64) -> Arc<MediaInfo> {
         Arc::new(MediaInfo {
             path: PathBuf::from(name),
-            container: "mp4".into(),
+            container: "mov,mp4".into(),
             duration_s: dur,
             bitrate_kbps: None,
             video: Some(VideoInfo {
@@ -184,62 +663,145 @@ mod tests {
                 fps: 30.0,
                 variable_frame_rate: false,
             }),
-            audio: None,
+            audio: Some(AudioInfo {
+                codec: "aac".into(),
+                sample_rate: 48000,
+                channels: 2,
+            }),
         })
     }
 
-    fn track() -> Track {
-        Track {
-            clips: vec![Clip::new(media("a", 10.0)), Clip::new(media("b", 5.0))],
+    fn sound(name: &str, dur: f64) -> Arc<MediaInfo> {
+        Arc::new(MediaInfo {
+            path: PathBuf::from(name),
+            container: "mp3".into(),
+            duration_s: dur,
+            bitrate_kbps: None,
+            video: None,
+            audio: Some(AudioInfo {
+                codec: "mp3".into(),
+                sample_rate: 44100,
+                channels: 2,
+            }),
+        })
+    }
+
+    fn main_ref(clip: usize) -> ClipRef {
+        ClipRef {
+            kind: TrackKind::Video,
+            track: 0,
+            clip,
         }
     }
 
     #[test]
-    fn hits_and_duration() {
-        let t = track();
+    fn main_track_is_magnetic() {
+        let mut t = Timeline::default();
+        t.append(video("a", 10.0));
+        t.append(video("b", 5.0));
         assert_eq!(t.duration(), 15.0);
-        assert_eq!(t.hit(0.0).unwrap().index, 0);
-        let h = t.hit(12.0).unwrap();
-        assert_eq!((h.index, h.clip_start, h.src_time), (1, 10.0, 2.0));
-        assert!(t.hit(15.0).is_none());
+        assert!(t.split(main_ref(0), 4.0, 0.01));
+        assert_eq!(t.video[0].clips.len(), 3);
+        assert_eq!(t.video[0].clips[1].start, 4.0);
+        t.remove(main_ref(1)); // removes 4..10, gap closes
+        assert_eq!(t.duration(), 9.0);
+        assert_eq!(t.video[0].clips[1].start, 4.0);
+        t.trim_end(main_ref(0), 2.0, 0.01);
+        assert_eq!(t.video[0].clips[1].start, 2.0);
     }
 
     #[test]
-    fn split_keeps_duration() {
-        let mut t = track();
-        assert!(t.split(4.0, 0.01));
-        assert_eq!(t.clips.len(), 3);
-        assert_eq!((t.clips[0].src_in, t.clips[0].src_out), (0.0, 4.0));
-        assert_eq!((t.clips[1].src_in, t.clips[1].src_out), (4.0, 10.0));
-        assert_eq!(t.duration(), 15.0);
-        assert!(!t.split(4.0, 0.01), "no split exactly on an edge");
+    fn overlay_tracks_keep_positions_and_avoid_overlap() {
+        let mut t = Timeline::default();
+        t.append(video("main", 30.0));
+        let a = t.insert(video("logo", 5.0), TrackKind::Video, 1, 3.0);
+        assert_eq!(t.video.len(), 2);
+        assert_eq!(t.video[1].clips[0].start, 3.0);
+        // An overlapping drop goes to a new track above.
+        t.insert(video("pip", 5.0), TrackKind::Video, 1, 4.0);
+        assert_eq!(t.video.len(), 3);
+        // Trimming the left edge of an overlay clip keeps its right edge.
+        let r = t.find(a).unwrap();
+        t.trim_start(r, 1.0, 0.01);
+        let c = t.get(t.find(a).unwrap()).unwrap();
+        assert_eq!((c.start, c.src_in, c.end()), (4.0, 1.0, 8.0));
+        assert_eq!(t.video_layers_at(4.5).len(), 3);
+        assert_eq!(t.video_layers_at(20.0).len(), 1);
     }
 
     #[test]
-    fn trims_are_clamped() {
-        let mut t = track();
-        t.trim_start(0, -3.0, 0.1);
-        assert_eq!(t.clips[0].src_in, 0.0);
-        t.trim_start(0, 9.99, 0.1);
-        assert!((t.clips[0].src_in - 9.9).abs() < 1e-9);
-        t.trim_end(1, 99.0, 0.1);
-        assert_eq!(t.clips[1].src_out, 5.0);
-        t.trim_end(1, 2.0, 0.1);
-        assert_eq!(t.clips[1].src_out, 2.0);
-        assert!((t.duration() - 2.1).abs() < 1e-9);
+    fn moving_and_detaching() {
+        let mut t = Timeline::default();
+        t.append(video("a", 10.0));
+        t.append(video("b", 10.0));
+        // Drag clip b before a on the main track.
+        let r = t.move_clip(main_ref(1), 0, 0.0).unwrap();
+        assert_eq!(r.clip, 0);
+        assert_eq!(t.video[0].clips[0].path, PathBuf::from("b"));
+        // Move a to an overlay track at 25 s.
+        let r = t.move_clip(main_ref(1), 1, 25.0).unwrap();
+        assert_eq!((r.track, t.get(r).unwrap().start), (1, 25.0));
+        assert_eq!(t.duration(), 35.0);
+
+        let id = t.detach_audio(main_ref(0)).unwrap();
+        assert!(t.video[0].clips[0].audio_muted);
+        assert_eq!(t.get(t.find(id).unwrap()).unwrap().start, 0.0);
+        assert_eq!(t.audible_clips().count(), 2); // detached + overlay clip
+        t.audio[0].muted = true;
+        assert_eq!(t.audible_clips().count(), 1);
+    }
+
+    #[test]
+    fn sound_files_go_to_audio_tracks() {
+        let mut t = Timeline::default();
+        t.append(sound("music.mp3", 60.0));
+        assert_eq!(t.audio[0].clips.len(), 1);
+        t.insert(sound("fx.wav", 2.0), TrackKind::Video, 0, 5.0);
+        assert_eq!(t.video[0].clips.len(), 0);
+        assert_eq!(
+            t.audio.len(),
+            2,
+            "overlapping sound goes to a second audio track"
+        );
+    }
+
+    #[test]
+    fn fades_shape_gain() {
+        let mut c = Clip::new(video("a", 10.0));
+        c.fade_in = 2.0;
+        c.fade_out = 4.0;
+        assert_eq!(c.gain_at(1.0), 0.5);
+        assert_eq!(c.gain_at(5.0), 1.0);
+        assert_eq!(c.gain_at(8.0), 0.5);
+    }
+
+    #[test]
+    fn placement_fits_and_crops() {
+        let tr = Transform::default();
+        let p = tr.placement((1920, 1080), (1080, 1920));
+        assert_eq!(p.visible, [0.0, 656.25, 1080.0, 607.5]);
+        let tr = Transform {
+            crop: [0.25, 0.0, 0.25, 0.0],
+            ..Default::default()
+        };
+        let p = tr.placement((1920, 1080), (1080, 1920));
+        assert!((p.visible[2] - 1080.0).abs() < 0.01);
+        assert!((p.full[2] - 2160.0).abs() < 0.01);
+        assert!((p.full[0] + 540.0).abs() < 0.01);
+        assert!(
+            (Transform::default().fill_scale((1920, 1080), (1080, 1920)) - 3.160_494).abs() < 1e-3
+        );
     }
 
     #[test]
     fn undo_redo() {
-        let mut t = track();
+        let mut t = Timeline::default();
         let mut h = History::default();
         h.record(&t);
-        t.remove(0);
-        assert_eq!(t.clips.len(), 1);
+        t.append(video("a", 3.0));
         assert!(h.undo(&mut t));
-        assert_eq!(t.clips.len(), 2);
+        assert!(t.is_empty());
         assert!(h.redo(&mut t));
-        assert_eq!(t.clips.len(), 1);
-        assert!(!h.redo(&mut t));
+        assert_eq!(t.clip_count(), 1);
     }
 }
