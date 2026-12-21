@@ -1,13 +1,12 @@
 name: Build Windows exe
 
 # Every push builds the exe (download it from the run's Artifacts).
-# Publishing a GitHub Release with a tag like v0.2.0 builds the exe again and
-# attaches the zip to that release, which the app's auto-updater picks up.
+# A tag like v0.2.0 also publishes a GitHub Release with the zip attached,
+# which the app's auto-updater picks up.
 on:
   push:
     branches: [main]
-  release:
-    types: [published]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
