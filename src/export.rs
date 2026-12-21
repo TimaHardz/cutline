@@ -307,6 +307,30 @@ pub struct Job {
     pub background: [u8; 3],
 }
 
+/// Where a text clip's rendered layer goes for the export.
+fn text_png(clip: &Clip, canvas: (u32, u32)) -> PathBuf {
+    let key = clip
+        .text
+        .as_ref()
+        .map_or(0, |t| crate::text::style_key(t, canvas));
+    std::env::temp_dir().join(format!("cutline-text-{key:016x}.png"))
+}
+
+/// Draws every text clip to a PNG the size of the canvas.
+fn write_texts(job: &Job) -> Result<(), String> {
+    for c in job.timeline.all_clips() {
+        if let Some(style) = &c.text {
+            let path = text_png(c, job.canvas);
+            if !path.exists() {
+                let img = crate::text::render(style, job.canvas);
+                crate::text::write_png(&img, &path)
+                    .map_err(|e| format!("Couldn't draw a text clip: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn even(v: f32) -> i64 {
     ((v.round() as i64 + 1) & !1).max(2)
 }
@@ -397,7 +421,12 @@ fn build_args(
                 dur,
             ]);
         }
-        args.extend(["-i".into(), clip.path().to_string_lossy().into_owned()]);
+        let path = if clip.is_text() {
+            text_png(clip, job.canvas)
+        } else {
+            clip.path().clone()
+        };
+        args.extend(["-i".into(), path.to_string_lossy().into_owned()]);
     }
     let input_of = |c: &Clip| inputs.iter().position(|i| i.id == c.id).unwrap();
 
@@ -407,7 +436,12 @@ fn build_args(
         let v = clip.media.video.as_ref().unwrap();
         let i = input_of(clip);
         let tr = &clip.transform;
-        let p = tr.placement((v.width, v.height), job.canvas);
+        let src = if clip.is_text() {
+            job.canvas
+        } else {
+            (v.width, v.height)
+        };
+        let p = tr.placement(src, job.canvas);
         let [l, t, rr, bb] = tr.crop;
         let (vw, vh) = (even(p.visible[2]), even(p.visible[3]));
         let mut f = format!("[{i}:v:0]");
@@ -433,10 +467,39 @@ fn build_args(
             );
         }
         f += &format!("scale={vw}:{vh}:flags=bicubic,setsar=1,fps={fps},format=yuva420p,");
+        // Colour: temperature as red/blue gains, then eq (works on yuva420p,
+        // so text and PNG transparency survive).
+        let c = &clip.color;
+        if c.temperature.abs() > 1e-4 {
+            let (gr, gb) = c.temperature_gains();
+            f += &format!("colorchannelmixer=rr={gr:.4}:bb={gb:.4},format=yuva420p,");
+        }
+        if c.brightness.abs() > 1e-4
+            || (c.contrast - 1.0).abs() > 1e-4
+            || (c.saturation - 1.0).abs() > 1e-4
+        {
+            f += &format!(
+                "eq=brightness={:.4}:contrast={:.4}:saturation={:.4},",
+                c.brightness, c.contrast, c.saturation
+            );
+        }
         if tr.opacity < 0.999 {
             f += &format!("colorchannelmixer=aa={:.4},", tr.opacity.clamp(0.0, 1.0));
         }
-        f += &format!("setpts=PTS-STARTPTS+{:.6}/TB[v{k}];", clip.start);
+        f += &format!("setpts=PTS-STARTPTS+{:.6}/TB", clip.start);
+        // Picture fades and cross-fades are alpha fades at timeline time.
+        let fade_in = clip.picture_fade_in.max(clip.xfade);
+        if fade_in > 0.0 {
+            f += &format!(",fade=t=in:st={:.6}:d={fade_in:.6}:alpha=1", clip.start);
+        }
+        if clip.picture_fade_out > 0.0 {
+            f += &format!(
+                ",fade=t=out:st={:.6}:d={:.6}:alpha=1",
+                clip.end() - clip.picture_fade_out,
+                clip.picture_fade_out
+            );
+        }
+        f += &format!("[v{k}];");
         graph += &f;
         graph += &format!(
             "[base{k}][v{k}]overlay=x={}:y={}:eof_action=pass:enable='between(t,{:.6},{:.6})'[base{}];",
@@ -489,14 +552,14 @@ fn build_args(
                 clip.duration(),
                 clip.volume
             );
-            if clip.fade_in > 0.0 {
-                f += &format!(",afade=t=in:st=0:d={:.4}", clip.fade_in);
+            let (fade_in, fade_out) = (clip.audio_fade_in(), clip.audio_fade_out());
+            if fade_in > 0.0 {
+                f += &format!(",afade=t=in:st=0:d={fade_in:.4}");
             }
-            if clip.fade_out > 0.0 {
+            if fade_out > 0.0 {
                 f += &format!(
-                    ",afade=t=out:st={:.4}:d={:.4}",
-                    (clip.duration() - clip.fade_out).max(0.0),
-                    clip.fade_out
+                    ",afade=t=out:st={:.4}:d={fade_out:.4}",
+                    (clip.duration() - fade_out).max(0.0),
                 );
             }
             f += &format!(",adelay={delay}:all=1[a{j}];");
@@ -729,6 +792,7 @@ fn run(
     if job.timeline.is_empty() {
         return Err("The timeline is empty.".into());
     }
+    write_texts(job)?;
     let duration = job.timeline.duration();
     let video_kbps = if s.size_is_predictable() {
         s.video_kbps(duration)
@@ -1098,12 +1162,7 @@ mod tests {
         // at 2× lasts 2.5 s, so 8.5 s in total.
         // FFmpeg 6 can deadlock on this graph (atempo feeding adelay); the
         // app ships FFmpeg 7+, so only check speed there.
-        let version = Command::new("ffmpeg").arg("-version").output().unwrap();
-        let version = String::from_utf8_lossy(&version.stdout).to_string();
-        let old = ["version 4.", "version 5.", "version 6."]
-            .iter()
-            .any(|v| version.contains(v));
-        if old {
+        if !modern_ffmpeg() {
             eprintln!("FFmpeg older than 7, skipping the speed export");
             std::fs::remove_dir_all(dir).ok();
             return;
@@ -1143,6 +1202,16 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// FFmpeg 7 and later read inputs in parallel; FFmpeg 6 can deadlock on
+    /// graphs where clips overlap in time. The app ships a recent FFmpeg.
+    fn modern_ffmpeg() -> bool {
+        let version = Command::new("ffmpeg").arg("-version").output().unwrap();
+        let version = String::from_utf8_lossy(&version.stdout).to_string();
+        !["version 4.", "version 5.", "version 6."]
+            .iter()
+            .any(|v| version.contains(v))
+    }
+
     #[test]
     fn atempo_chains_stay_in_range() {
         assert_eq!(atempo(1.0), "");
@@ -1155,5 +1224,116 @@ mod tests {
             .map(|f| f.parse::<f64>().unwrap())
             .product();
         assert!((product - 3.0).abs() < 1e-6);
+    }
+
+    /// Text, colour, a cross-fade and picture fades, end to end.
+    #[test]
+    fn exports_text_colour_and_crossfade() {
+        let dir = std::env::temp_dir().join(format!("cutline-look-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=320x180:rate=30")
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+            .args([
+                "-t",
+                "6",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&src)
+            .status();
+        if !made.map(|s| s.success()).unwrap_or(false) || !modern_ffmpeg() {
+            eprintln!("ffmpeg 7+ with libx264 not available, skipping");
+            return;
+        }
+        ffmpeg_next::init().unwrap();
+        let media = std::sync::Arc::new(probe::probe(&src).unwrap());
+        let mut timeline = Timeline::default();
+        timeline.append(media.clone());
+        timeline.append(media.clone());
+        for c in &mut timeline.video[0].clips {
+            c.src_out = 3.0;
+        }
+        timeline.video[0].clips[0].color.saturation = 0.0;
+        timeline.video[0].clips[1].xfade = 1.0;
+        timeline.video[0].clips[1].picture_fade_out = 0.5;
+        timeline.normalize();
+        assert!((timeline.duration() - 5.0).abs() < 1e-9);
+        let style = crate::model::TextStyle {
+            content: "I".into(),
+            size: 900.0,
+            ..Default::default()
+        };
+        let mut text = Clip::new_text((320, 180), style);
+        text.src_out = 2.0;
+        text.picture_fade_in = 0.5;
+        timeline
+            .video
+            .push(crate::model::Track::new(crate::model::TrackKind::Video));
+        timeline.video[1].clips.push(text);
+        timeline.normalize();
+        let job = Job {
+            timeline,
+            canvas: (320, 180),
+            background: [0, 0, 0],
+        };
+        let settings = Settings {
+            format: Format::Mp4,
+            height: 180,
+            fps: 30.0,
+            encoder: Encoder::X264,
+            speed: Speed::Fast,
+            size: SizeMode::Quality(Quality::High),
+            two_pass: false,
+            audio_kbps: 128,
+        };
+        let out = dir.join("look.mp4");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        run(
+            &job,
+            &settings,
+            &out,
+            &tx,
+            &egui::Context::default(),
+            &AtomicBool::new(false),
+            &Mutex::new(None),
+        )
+        .unwrap_or_else(|e| panic!("{e}\n{}", LAST_ARGS.lock().unwrap()));
+        let info = probe::probe(&out).unwrap();
+        assert!(
+            (info.duration_s - 5.0).abs() < 0.15,
+            "duration {}",
+            info.duration_s
+        );
+
+        // One RGB pixel at time `t`, position (x, y).
+        let pixel = |t: f64, x: u32, y: u32| -> [u8; 3] {
+            let o = Command::new("ffmpeg")
+                .args(["-loglevel", "error", "-ss", &format!("{t}"), "-i"])
+                .arg(&out)
+                .args(["-frames:v", "1", "-vf"])
+                .arg(format!("crop=1:1:{x}:{y},format=rgb24"))
+                .args(["-f", "rawvideo", "-"])
+                .output()
+                .unwrap();
+            [o.stdout[0], o.stdout[1], o.stdout[2]]
+        };
+        // Grey (saturation 0) in the first clip, in a colour bar of testsrc2.
+        let p = pixel(1.0, 20, 170);
+        let spread = p.iter().max().unwrap() - p.iter().min().unwrap();
+        assert!(spread < 24, "first clip should be grey: {p:?}");
+        // White text in the middle while it shows; gone after 2 s.
+        let mid = pixel(1.0, 160, 90);
+        assert!(mid.iter().all(|&c| c > 200), "text: {mid:?}");
+        // Fading out to black at the very end.
+        let end = pixel(4.95, 20, 170);
+        assert!(end.iter().all(|&c| c < 60), "end fade: {end:?}");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

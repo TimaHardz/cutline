@@ -270,22 +270,29 @@ impl CutlineApp {
     pub(crate) fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.add_space(2.0);
-            #[derive(Clone, Copy)]
+            #[derive(Clone, Copy, PartialEq)]
             enum Pick {
                 New,
                 Open,
                 Save,
                 SaveAs,
+                Shortcuts,
             }
             let mut pick = None;
             theme::menu_button(ui, "Project ▾", |ui| {
+                use crate::shortcuts::Action;
+                let keys = |a: Action| self.shortcuts.text(a);
                 let items = [
-                    (Pick::New, "New project", ""),
-                    (Pick::Open, "Open…", "Ctrl+O"),
-                    (Pick::Save, "Save", "Ctrl+S"),
-                    (Pick::SaveAs, "Save as…", "Ctrl+Shift+S"),
+                    (Pick::New, "New project", String::new()),
+                    (Pick::Open, "Open…", keys(Action::Open)),
+                    (Pick::Save, "Save", keys(Action::Save)),
+                    (Pick::SaveAs, "Save as…", keys(Action::SaveAs)),
+                    (Pick::Shortcuts, "Keyboard shortcuts…", String::new()),
                 ];
                 for (p, label, keys) in items {
+                    if p == Pick::Shortcuts {
+                        ui.separator();
+                    }
                     if ui
                         .add(egui::Button::new(label).shortcut_text(keys))
                         .clicked()
@@ -300,6 +307,7 @@ impl CutlineApp {
                 Some(Pick::Open) => self.open_project_dialog(ui.ctx()),
                 Some(Pick::Save) => self.save(false),
                 Some(Pick::SaveAs) => self.save(true),
+                Some(Pick::Shortcuts) => self.shortcuts_open = true,
                 None => {}
             }
 
@@ -386,13 +394,14 @@ impl CutlineApp {
         let additive = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift || i.modifiers.command);
         let mut add: Vec<Arc<MediaInfo>> = Vec::new();
         let mut import = false;
+        let mut add_text = false;
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
                 let cols = if ui.available_width() > 360.0 { 3 } else { 2 };
                 let w = (ui.available_width() - GAP * (cols - 1) as f32) / cols as f32;
                 let tile_h = w * 9.0 / 16.0 + 38.0;
-                let count = media.len() + 1; // the import tile comes first
+                let count = media.len() + 2; // the import and text tiles come first
                 let rows = count.div_ceil(cols);
                 let content = Rect::from_min_size(
                     ui.cursor().min,
@@ -408,16 +417,41 @@ impl CutlineApp {
                     Sense::click_and_drag(),
                 );
                 let mut tiles: Vec<(std::path::PathBuf, Rect)> = Vec::new();
-                let items: Vec<Option<&Arc<MediaInfo>>> = std::iter::once(None)
-                    .chain(media.iter().map(Some))
+                // None = Import tile, Some(None) = Text tile.
+                let items: Vec<Option<Option<&Arc<MediaInfo>>>> = [None, Some(None)]
+                    .into_iter()
+                    .chain(media.iter().map(|m| Some(Some(m))))
                     .collect();
                 for row in items.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = GAP;
                         for item in row {
                             match item {
-                                None => import |= import_tile(ui, w, tile_h).clicked(),
-                                Some(m) => {
+                                None => {
+                                    import |= action_tile(
+                                        ui,
+                                        w,
+                                        tile_h,
+                                        "+",
+                                        "Import",
+                                        "Video, audio, images",
+                                    )
+                                    .on_hover_text("Import files")
+                                    .clicked()
+                                }
+                                Some(None) => {
+                                    add_text |= action_tile(
+                                        ui,
+                                        w,
+                                        tile_h,
+                                        "T",
+                                        "Text",
+                                        "Titles and captions",
+                                    )
+                                    .on_hover_text("Add text at the playhead")
+                                    .clicked()
+                                }
+                                Some(Some(m)) => {
                                     let (rect, wants_add) = self.media_tile(ui, m, w, additive);
                                     tiles.push((m.path.clone(), rect));
                                     if wants_add {
@@ -476,6 +510,9 @@ impl CutlineApp {
             });
         if import {
             self.run_import_choice(Some(false), ui.ctx());
+        }
+        if add_text {
+            self.add_text();
         }
         for m in add {
             self.add_to_timeline(m);
@@ -1172,24 +1209,47 @@ impl CutlineApp {
                     None => self.project_inspector(ui),
                 }
                 ui.add_space(16.0);
-                section_title(ui, "Shortcuts");
+                ui.horizontal(|ui| {
+                    section_title(ui, "Shortcuts");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Customize…").clicked() {
+                            self.shortcuts_open = true;
+                        }
+                    });
+                });
                 ui.add_space(6.0);
-                for (keys, what) in [
-                    ("Space", "Play / pause"),
-                    ("S", "Split at playhead"),
-                    ("Del", "Delete clip"),
-                    ("Ctrl D", "Detach audio"),
-                    ("← →", "Step one frame"),
-                    ("Shift ← →", "Step one second"),
-                    ("J  L", "Back 5 s / play"),
-                    ("Ctrl Z / Y", "Undo / redo"),
-                    ("Ctrl S / O", "Save / open project"),
-                    ("I  O", "Mark in / out"),
-                    ("Ctrl E", "Export"),
-                    ("Ctrl wheel", "Zoom timeline"),
-                ] {
+                use crate::shortcuts::Action;
+                let first = |a: Action| {
+                    self.shortcuts
+                        .get(a)
+                        .first()
+                        .map_or("—".to_string(), |c| c.display())
+                };
+                let pair = |a: Action, b: Action| format!("{}  {}", first(a), first(b));
+                let rows = [
+                    (first(Action::PlayPause), "Play / pause"),
+                    (first(Action::Split), "Split at playhead"),
+                    (first(Action::Delete), "Delete clip"),
+                    (first(Action::Detach), "Detach audio"),
+                    (first(Action::AddText), "Add text"),
+                    (
+                        pair(Action::FrameBack, Action::FrameForward),
+                        "Step one frame",
+                    ),
+                    (
+                        pair(Action::SecondBack, Action::SecondForward),
+                        "Step one second",
+                    ),
+                    (pair(Action::Back5, Action::Play), "Back 5 s / play"),
+                    (pair(Action::Undo, Action::Redo), "Undo / redo"),
+                    (pair(Action::Save, Action::Open), "Save / open project"),
+                    (pair(Action::MarkIn, Action::MarkOut), "Mark in / out"),
+                    (first(Action::Export), "Export"),
+                    ("Ctrl wheel".to_string(), "Zoom timeline"),
+                ];
+                for (keys, what) in rows {
                     ui.horizontal(|ui| {
-                        key_chip(ui, keys);
+                        key_chip(ui, &keys);
                         ui.label(
                             RichText::new(what)
                                 .size(12.0)
@@ -1238,7 +1298,12 @@ impl CutlineApp {
             ui.add(egui::Image::new((tex.id(), vec2(w, w * ts.y / ts.x))).corner_radius(8));
             ui.add_space(8.0);
         }
-        ui.label(RichText::new(clip.media.file_name()).strong());
+        let name = if clip.is_text() {
+            "Text".to_string()
+        } else {
+            clip.media.file_name()
+        };
+        ui.label(RichText::new(name).strong());
         ui.label(
             RichText::new(format!(
                 "{} · {}",
@@ -1258,6 +1323,10 @@ impl CutlineApp {
         ui.add_space(10.0);
 
         ui.add_enabled_ui(!locked, |ui| {
+            if let Some(style) = &mut clip.text {
+                text_section(ui, style);
+                ui.add_space(10.0);
+            }
             let src = clip.media.video.as_ref().map(|v| (v.width, v.height));
             if let (TrackKind::Video, Some(src)) = (r.kind, src) {
                 sub_title(ui, "Transform");
@@ -1333,6 +1402,24 @@ impl CutlineApp {
                         ui.end_row();
                     });
                 ui.add_space(10.0);
+            }
+
+            if r.kind == TrackKind::Video && clip.media.video.is_some() {
+                let main = Timeline::is_main(r.kind, r.track);
+                let prev_len = if main && r.clip > 0 {
+                    self.timeline.video[0]
+                        .clips
+                        .get(r.clip - 1)
+                        .map(|c| c.duration())
+                } else {
+                    None
+                };
+                picture_section(ui, &mut clip, prev_len);
+                ui.add_space(10.0);
+                if !clip.is_text() {
+                    color_section(ui, &mut clip.color);
+                    ui.add_space(10.0);
+                }
             }
 
             if !clip.media.is_image() {
@@ -1423,6 +1510,10 @@ impl CutlineApp {
             if let Some(c) = self.timeline.get_mut(r) {
                 *c = clip.clone();
             }
+            // Cross-fades and lengths move the clips after this one.
+            if clip.xfade != original.xfade {
+                self.timeline.normalize();
+            }
         }
         if let Some(s) = new_speed {
             self.timeline.set_speed(r, s);
@@ -1431,6 +1522,9 @@ impl CutlineApp {
             self.detach_audio(r);
         }
 
+        if clip.is_text() {
+            return;
+        }
         egui::CollapsingHeader::new(RichText::new("File details").size(13.0))
             .default_open(false)
             .show(ui, |ui| {
@@ -1640,7 +1734,7 @@ impl CutlineApp {
         let fps = self.fps();
         let playing = self.player.clock.playing();
         let t = self.player.time();
-        for c in self.timeline.all_clips() {
+        for c in self.timeline.all_clips().filter(|c| !c.is_text()) {
             self.thumbs.request(&c.media);
         }
         let out = self.view.show(
@@ -1691,8 +1785,15 @@ impl CutlineApp {
     }
 }
 
-/// The always-present "Import" square at the start of the media bin.
-fn import_tile(ui: &mut egui::Ui, w: f32, h: f32) -> egui::Response {
+/// The always-present "Import" and "Text" squares at the start of the media bin.
+fn action_tile(
+    ui: &mut egui::Ui,
+    w: f32,
+    h: f32,
+    icon: &str,
+    title: &str,
+    sub: &str,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let thumb = Rect::from_min_size(rect.min, vec2(w, w * 9.0 / 16.0));
     let hovered = resp.hovered();
@@ -1711,26 +1812,190 @@ fn import_tile(ui: &mut egui::Ui, w: f32, h: f32) -> egui::Response {
     p.text(
         thumb.center(),
         Align2::CENTER_CENTER,
-        "+",
+        icon,
         FontId::proportional(26.0),
         theme::main_light(),
     );
     p.text(
         pos2(rect.left() + 2.0, thumb.bottom() + 4.0),
         Align2::LEFT_TOP,
-        "Import",
+        title,
         FontId::proportional(12.0),
         Color32::from_gray(225),
     );
     p.text(
         pos2(rect.left() + 2.0, thumb.bottom() + 21.0),
         Align2::LEFT_TOP,
-        "Video, audio, images",
+        sub,
         FontId::proportional(11.0),
         Color32::from_gray(130),
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Import files")
+}
+
+/// Text content, font, size, colour and outline of a text clip.
+fn text_section(ui: &mut egui::Ui, style: &mut crate::model::TextStyle) {
+    sub_title(ui, "Text");
+    ui.add(
+        egui::TextEdit::multiline(&mut style.content)
+            .desired_rows(2)
+            .desired_width(f32::INFINITY)
+            .hint_text("Type your text"),
+    );
+    ui.add_space(6.0);
+    egui::Grid::new("text_style")
+        .num_columns(2)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            field_label(ui, "Font");
+            let shown = if style.font.is_empty() {
+                "Built-in"
+            } else {
+                style.font.as_str()
+            };
+            egui::ComboBox::from_id_salt("text_font")
+                .selected_text(shown)
+                .width(ui.available_width().min(180.0))
+                .height(320.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut style.font, String::new(), "Built-in");
+                    for f in crate::text::families() {
+                        ui.selectable_value(&mut style.font, f.clone(), RichText::new(f.as_str()));
+                    }
+                });
+            ui.end_row();
+            field_label(ui, "Size");
+            ui.add(
+                egui::DragValue::new(&mut style.size)
+                    .range(8.0..=600.0)
+                    .speed(1.0)
+                    .max_decimals(0)
+                    .suffix(" px"),
+            )
+            .on_hover_text("Letter size on a 1080p canvas");
+            ui.end_row();
+            field_label(ui, "Colour");
+            color_button(ui, &mut style.color);
+            ui.end_row();
+            field_label(ui, "Outline");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut style.outline)
+                        .range(0.0..=40.0)
+                        .speed(0.2)
+                        .max_decimals(1)
+                        .suffix(" px"),
+                );
+                color_button(ui, &mut style.outline_color);
+            });
+            ui.end_row();
+        });
+}
+
+fn color_button(ui: &mut egui::Ui, rgba: &mut [u8; 4]) {
+    let [r, g, b, a] = *rgba;
+    let mut c = Color32::from_rgba_unmultiplied(r, g, b, a);
+    if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::OnlyBlend)
+        .changed()
+    {
+        *rgba = c.to_srgba_unmultiplied();
+    }
+}
+
+/// Picture fades and, on the main track, the cross-fade from the previous clip.
+fn picture_section(ui: &mut egui::Ui, clip: &mut crate::model::Clip, prev_len: Option<f64>) {
+    sub_title(ui, "Picture");
+    let dur = clip.duration();
+    egui::Grid::new("picture")
+        .num_columns(2)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            field_label(ui, "Fade in");
+            ui.add(
+                egui::DragValue::new(&mut clip.picture_fade_in)
+                    .range(0.0..=(dur - clip.picture_fade_out).max(0.0))
+                    .speed(0.05)
+                    .max_decimals(2)
+                    .suffix(" s"),
+            );
+            ui.end_row();
+            field_label(ui, "Fade out");
+            ui.add(
+                egui::DragValue::new(&mut clip.picture_fade_out)
+                    .range(0.0..=(dur - clip.picture_fade_in).max(0.0))
+                    .speed(0.05)
+                    .max_decimals(2)
+                    .suffix(" s"),
+            );
+            ui.end_row();
+            if let Some(prev) = prev_len {
+                field_label(ui, "Cross-fade");
+                ui.add(
+                    egui::DragValue::new(&mut clip.xfade)
+                        .range(0.0..=(prev.min(dur) * 0.5).max(0.0))
+                        .speed(0.05)
+                        .max_decimals(2)
+                        .suffix(" s"),
+                )
+                .on_hover_text("Blend in from the previous clip. The clips overlap by this much.");
+                ui.end_row();
+            }
+        });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        for (label, secs) in [("0.5 s", 0.5f64), ("1 s", 1.0)] {
+            if ui
+                .small_button(format!("Fade both {label}"))
+                .on_hover_text("Fade in and out")
+                .clicked()
+            {
+                clip.picture_fade_in = secs.min(dur / 2.0);
+                clip.picture_fade_out = secs.min(dur / 2.0);
+            }
+        }
+    });
+    ui.label(
+        RichText::new(
+            "On the main track, fades go to the background colour (black unless changed).",
+        )
+        .size(11.0)
+        .weak(),
+    );
+}
+
+/// Brightness, contrast, saturation and temperature.
+fn color_section(ui: &mut egui::Ui, c: &mut crate::model::ColorAdjust) {
+    ui.horizontal(|ui| {
+        sub_title(ui, "Colour");
+        if !c.is_neutral() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("Reset").clicked() {
+                    *c = Default::default();
+                }
+            });
+        }
+    });
+    egui::Grid::new("colour")
+        .num_columns(2)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            // Shown as -100..100 around the neutral value.
+            let row = |ui: &mut egui::Ui, name: &str, v: &mut f32, neutral: f32, span: f32| {
+                field_label(ui, name);
+                let mut shown = (*v - neutral) / span * 100.0;
+                if ui
+                    .add(egui::Slider::new(&mut shown, -100.0..=100.0).max_decimals(0))
+                    .changed()
+                {
+                    *v = neutral + shown / 100.0 * span;
+                }
+                ui.end_row();
+            };
+            row(ui, "Brightness", &mut c.brightness, 0.0, 0.3);
+            row(ui, "Contrast", &mut c.contrast, 1.0, 0.5);
+            row(ui, "Saturation", &mut c.saturation, 1.0, 1.0);
+            row(ui, "Temperature", &mut c.temperature, 0.0, 1.0);
+        });
 }
 
 fn sub_title(ui: &mut egui::Ui, title: &str) {

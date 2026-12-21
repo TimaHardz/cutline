@@ -79,10 +79,16 @@ pub struct CutlineApp {
     pub(crate) player: Player,
     pub(crate) texture: Option<TextureHandle>,
     pub(crate) export: ExportDialog,
+    pub(crate) shortcuts: crate::shortcuts::Shortcuts,
+    pub(crate) shortcuts_open: bool,
+    /// Waiting for a key press to give to this action.
+    pub(crate) capture: Option<crate::shortcuts::Action>,
+    pub(crate) capture_note: Option<String>,
 }
 
 impl CutlineApp {
     pub fn new(cc: &eframe::CreationContext<'_>, open: Vec<PathBuf>) -> Self {
+        crate::text::warm_up();
         let (import_tx, import_rx) = channel();
         let update = match updater::spawn_check() {
             Some(rx) => UpdateState::Checking(rx),
@@ -122,6 +128,10 @@ impl CutlineApp {
             crop_mode: None,
             texture: None,
             export: ExportDialog::new(),
+            shortcuts: crate::shortcuts::Shortcuts::load(),
+            shortcuts_open: false,
+            capture: None,
+            capture_note: None,
         };
         crate::theme::apply(&cc.egui_ctx);
         app.import(open, &cc.egui_ctx);
@@ -218,6 +228,43 @@ impl CutlineApp {
     }
 
     /// Sets the canvas from the first video on the timeline, if not set yet.
+    /// Text clips are canvas-sized layers; keep them in step with the canvas.
+    fn fit_text_to_canvas(&mut self) {
+        let size = self.canvas.map_or((1920, 1080), |c| c.size());
+        let stale = |c: &crate::model::Clip| {
+            c.is_text()
+                && c.media
+                    .video
+                    .as_ref()
+                    .is_none_or(|v| (v.width, v.height) != size)
+        };
+        if self.timeline.all_clips().any(stale) {
+            let media = crate::model::text_media(size);
+            for c in self.timeline.all_clips_mut() {
+                if stale(c) {
+                    c.media = media.clone();
+                }
+            }
+            self.sync_scene();
+        }
+    }
+
+    /// Adds a text clip at the playhead on the lowest free overlay track.
+    pub(crate) fn add_text(&mut self) {
+        self.history.record(&self.timeline);
+        let size = self.canvas.map_or((1920, 1080), |c| c.size());
+        let style = crate::model::TextStyle {
+            font: crate::text::default_family(),
+            ..Default::default()
+        };
+        let mut clip = crate::model::Clip::new_text(size, style);
+        clip.start = self.player.time();
+        let id = clip.id;
+        self.timeline.place_clip(clip, TrackKind::Video, 1);
+        self.view.select(Some(id));
+        self.sync_scene();
+    }
+
     fn ensure_canvas(&mut self) {
         if self.canvas.is_some() {
             return;
@@ -225,6 +272,7 @@ impl CutlineApp {
         let Some(media) = self
             .timeline
             .all_clips()
+            .filter(|c| !c.is_text())
             .map(|c| c.media.clone())
             .find(|m| m.video.is_some())
         else {
@@ -633,85 +681,169 @@ impl CutlineApp {
         }
         let frame = 1.0 / self.fps();
         let t = self.player.time();
-        let key = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
-        let none = Modifiers::NONE;
-
-        if key(none, Key::Space) || key(none, Key::K) {
-            self.player.toggle();
+        if self.capture.is_some() {
+            return; // the shortcuts window is listening for a new key
         }
-        if key(none, Key::L) {
-            self.player.play();
-        }
-        if key(none, Key::J) {
-            self.player.seek(t - 5.0);
-        }
-        if self.crop_mode.is_some() && (key(none, Key::Enter) || key(none, Key::Escape)) {
+        if self.crop_mode.is_some()
+            && ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::Enter)
+                    || i.consume_key(Modifiers::NONE, Key::Escape)
+            })
+        {
             self.crop_mode = None;
-        }
-        if key(none, Key::I) {
-            self.view.mark_in = Some(t);
-            if self.view.mark_out.is_some_and(|o| o <= t) {
-                self.view.mark_out = None;
-            }
-        }
-        if key(none, Key::O) {
-            self.view.mark_out = Some(t);
-            if self.view.mark_in.is_some_and(|i| i >= t) {
-                self.view.mark_in = None;
-            }
-        }
-        if key(Modifiers::ALT, Key::X) {
-            self.view.mark_in = None;
-            self.view.mark_out = None;
-        }
-        if key(none, Key::S) {
-            self.split();
-        }
-        if key(none, Key::Delete) || key(none, Key::Backspace) {
-            self.delete_selected();
-        }
-        if key(none, Key::ArrowLeft) {
-            self.player.seek(t - frame);
-        }
-        if key(none, Key::ArrowRight) {
-            self.player.seek(t + frame);
-        }
-        if key(Modifiers::SHIFT, Key::ArrowLeft) {
-            self.player.seek(t - 1.0);
-        }
-        if key(Modifiers::SHIFT, Key::ArrowRight) {
-            self.player.seek(t + 1.0);
-        }
-        if key(none, Key::Home) {
-            self.player.seek(0.0);
-        }
-        if key(none, Key::End) {
-            self.player.seek(self.timeline.duration());
         }
         if ctx.input(|i| i.modifiers.command) {
             self.commit_edit();
         }
-        if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || key(Modifiers::COMMAND, Key::Y) {
-            self.history.redo(&mut self.timeline);
-        } else if key(Modifiers::COMMAND, Key::Z) {
-            self.history.undo(&mut self.timeline);
-        }
-        if key(Modifiers::COMMAND, Key::E) && !self.timeline.is_empty() {
-            self.export.open = true;
-        }
-        if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
-            self.save(true);
-        } else if key(Modifiers::COMMAND, Key::S) {
-            self.save(false);
-        }
-        if key(Modifiers::COMMAND, Key::O) {
-            self.open_project_dialog(ctx);
-        }
-        if key(Modifiers::COMMAND, Key::D) {
-            if let Some(r) = self.selected().filter(|r| !self.locked_track(*r)) {
-                self.detach_audio(r);
+        use crate::shortcuts::Action as A;
+        for action in self.shortcuts.pressed(ctx) {
+            match action {
+                A::PlayPause => self.player.toggle(),
+                A::Play => self.player.play(),
+                A::Back5 => self.player.seek(t - 5.0),
+                A::FrameBack => self.player.seek(t - frame),
+                A::FrameForward => self.player.seek(t + frame),
+                A::SecondBack => self.player.seek(t - 1.0),
+                A::SecondForward => self.player.seek(t + 1.0),
+                A::ToStart => self.player.seek(0.0),
+                A::ToEnd => self.player.seek(self.timeline.duration()),
+                A::Split => self.split(),
+                A::Delete => self.delete_selected(),
+                A::Detach => {
+                    if let Some(r) = self.selected().filter(|r| !self.locked_track(*r)) {
+                        self.detach_audio(r);
+                    }
+                }
+                A::AddText => self.add_text(),
+                A::MarkIn => {
+                    self.view.mark_in = Some(t);
+                    if self.view.mark_out.is_some_and(|o| o <= t) {
+                        self.view.mark_out = None;
+                    }
+                }
+                A::MarkOut => {
+                    self.view.mark_out = Some(t);
+                    if self.view.mark_in.is_some_and(|i| i >= t) {
+                        self.view.mark_in = None;
+                    }
+                }
+                A::ClearMarks => {
+                    self.view.mark_in = None;
+                    self.view.mark_out = None;
+                }
+                A::Undo => {
+                    self.history.undo(&mut self.timeline);
+                }
+                A::Redo => {
+                    self.history.redo(&mut self.timeline);
+                }
+                A::Save => self.save(false),
+                A::SaveAs => self.save(true),
+                A::Open => self.open_project_dialog(ctx),
+                A::Export => {
+                    if !self.timeline.is_empty() {
+                        self.export.open = true;
+                    }
+                }
             }
         }
+    }
+
+    /// Lists every shortcut and lets the user give an action a new key.
+    fn shortcuts_window(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts_open {
+            self.capture = None;
+            return;
+        }
+        use crate::shortcuts::{Action, Combo};
+        // Listening for a key: take the first press (Esc cancels).
+        if let Some(action) = self.capture {
+            let pressed = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+            });
+            if let Some((key, mods)) = pressed {
+                ctx.input_mut(|i| i.consume_key(mods, key));
+                self.capture = None;
+                if key == Key::Escape && mods.is_none() {
+                    self.capture_note = None;
+                } else {
+                    let combo = Combo::from_event(key, mods);
+                    self.capture_note = self.shortcuts.assign(action, combo).map(|old| {
+                        format!("{} was taken from \"{}\".", combo.display(), old.label())
+                    });
+                    self.shortcuts.save();
+                }
+            }
+        }
+        let mut open = self.shortcuts_open;
+        egui::Window::new("Keyboard shortcuts")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Click a shortcut, then press the new key. Esc cancels.")
+                        .size(12.0)
+                        .weak(),
+                );
+                if let Some(note) = &self.capture_note {
+                    ui.colored_label(crate::theme::accent(), note);
+                }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() * 0.6)
+                    .show(ui, |ui| {
+                        egui::Grid::new("shortcuts_grid")
+                            .num_columns(2)
+                            .spacing([24.0, 6.0])
+                            .show(ui, |ui| {
+                                for a in Action::ALL {
+                                    ui.label(a.label());
+                                    let listening = self.capture == Some(a);
+                                    let text = if listening {
+                                        "Press a key…".to_string()
+                                    } else {
+                                        let t = self.shortcuts.text(a);
+                                        if t.is_empty() {
+                                            "None".into()
+                                        } else {
+                                            t
+                                        }
+                                    };
+                                    let btn = egui::Button::new(
+                                        RichText::new(text).monospace().size(12.0),
+                                    )
+                                    .selected(listening)
+                                    .min_size(egui::vec2(150.0, 0.0));
+                                    if ui.add(btn).clicked() {
+                                        self.capture = if listening { None } else { Some(a) };
+                                        self.capture_note = None;
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                ui.add_space(8.0);
+                if crate::theme::hold_button(ui, "Hold to reset all", crate::theme::danger())
+                    .changed()
+                {
+                    self.shortcuts = Default::default();
+                    self.shortcuts.save();
+                    self.capture = None;
+                    self.capture_note = Some("All shortcuts are back to their defaults.".into());
+                }
+            });
+        self.shortcuts_open = open;
     }
 
     /// Asks whether to restore unsaved work from the last session.
@@ -845,6 +977,7 @@ impl eframe::App for CutlineApp {
         self.poll_background();
         self.thumbs.poll(ctx);
         self.proxies.poll();
+        self.fit_text_to_canvas();
         self.handle_drops(ctx);
         // A new press starts a new gesture: finish any pending edit first.
         if ctx.input(|i| i.pointer.any_pressed()) {
@@ -911,6 +1044,7 @@ impl eframe::App for CutlineApp {
         }
         self.recovery_window(ctx);
         self.export_window(ctx);
+        self.shortcuts_window(ctx);
         self.update_overlay(ctx);
         if self.player.clock.playing() {
             ctx.request_repaint();

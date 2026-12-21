@@ -11,6 +11,8 @@ mod player;
 mod probe;
 mod project;
 mod proxy;
+mod shortcuts;
+mod text;
 mod theme;
 mod thumbs;
 mod timeline;

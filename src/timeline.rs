@@ -599,7 +599,11 @@ impl TimelineView {
                 let on_video = timeline
                     .find(id)
                     .is_some_and(|r| r.kind == TrackKind::Video);
-                if on_video && clip.media.video.is_some() && ui.button("⛶ Crop").clicked() {
+                if on_video
+                    && clip.media.video.is_some()
+                    && !clip.is_text()
+                    && ui.button("⛶ Crop").clicked()
+                {
                     out.action = Some((ClipAction::Crop, id));
                     ui.close();
                 }
@@ -858,12 +862,23 @@ impl TimelineView {
         let audio_row = kind == TrackKind::Audio;
         let base = if audio_row {
             theme::accent().gamma_multiply(0.35)
+        } else if clip.is_text() {
+            theme::hsl(174.0, 0.15, 0.30)
         } else {
             theme::main_dark()
         };
         painter.rect_filled(r, radius, base);
         let clipped = painter.with_clip_rect(r.shrink(1.0).intersect(painter.clip_rect()));
-        if !audio_row {
+        if let Some(style) = &clip.text {
+            let line = style.content.lines().next().unwrap_or_default();
+            clipped.text(
+                Pos2::new(r.left() + 8.0, (r.top() + 17.0 + r.bottom()) / 2.0),
+                Align2::LEFT_CENTER,
+                line,
+                FontId::proportional(14.0),
+                Color32::WHITE,
+            );
+        } else if !audio_row {
             // Filmstrip: tile frames across the clip, each showing its source time.
             if let Some(strip) = thumbs.get(clip.path()) {
                 let tile_w = r.height() * 16.0 / 9.0;
@@ -921,9 +936,13 @@ impl TimelineView {
             } else {
                 String::new()
             };
+            let name = if clip.is_text() {
+                "Text".to_string()
+            } else {
+                clip.media.file_name()
+            };
             let label = format!(
-                "{muted}{}  ·  {}{speed}",
-                clip.media.file_name(),
+                "{muted}{name}  ·  {}{speed}",
                 crate::probe::format_duration(clip.duration())
             );
             painter
@@ -947,6 +966,36 @@ impl TimelineView {
                 };
                 clipped.line_segment([a, b], Stroke::new(1.5, Color32::from_white_alpha(200)));
             }
+        }
+        // Picture fades: a dark wedge at each end.
+        for (fade, left) in [(clip.picture_fade_in, true), (clip.picture_fade_out, false)] {
+            if fade > 0.0 && !audio_row {
+                let w = (fade as f32 * self.zoom).min(r.width());
+                let (x0, x1) = if left {
+                    (r.left(), r.left() + w)
+                } else {
+                    (r.right(), r.right() - w)
+                };
+                let pts = vec![
+                    Pos2::new(x0, r.top() + 17.0),
+                    Pos2::new(x1, r.top() + 17.0),
+                    Pos2::new(x0, r.bottom()),
+                ];
+                clipped.add(egui::Shape::convex_polygon(
+                    pts,
+                    Color32::from_black_alpha(150),
+                    Stroke::NONE,
+                ));
+            }
+        }
+        // Cross-fade with the previous clip: an X over the overlap.
+        if clip.xfade > 0.0 {
+            let w = (clip.xfade as f32 * self.zoom).min(r.width());
+            let x = Rect::from_min_max(r.left_top(), Pos2::new(r.left() + w, r.bottom()));
+            painter.rect_filled(x, 4.0, Color32::from_black_alpha(110));
+            let st = Stroke::new(1.5, theme::accent());
+            painter.line_segment([x.left_top(), x.right_bottom()], st);
+            painter.line_segment([x.left_bottom(), x.right_top()], st);
         }
         if dim {
             painter.rect_filled(r, radius, Color32::from_black_alpha(140));

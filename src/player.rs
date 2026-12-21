@@ -212,6 +212,7 @@ fn video_thread(
 ) {
     let mut scene = Arc::new(Scene::default());
     let mut layers: HashMap<u64, Layer> = HashMap::new();
+    let mut texts = crate::text::Cache::default();
     let mut shown_key: Option<Vec<(u64, u64)>> = None;
 
     loop {
@@ -252,8 +253,24 @@ fn video_thread(
         let canvas = preview_size(scene.canvas);
         let mut key = Vec::with_capacity(active.len());
         let mut ready = Vec::with_capacity(active.len());
+        texts.retain(|id| active.iter().any(|c| c.id == id));
         for clip in &active {
             let Some(v) = &clip.media.video else { continue };
+            let look = Look::of(clip, t);
+            if let Some(style) = &clip.text {
+                let place = clip.transform.placement(canvas, canvas);
+                let size = (
+                    (place.full[2].round() as u32).clamp(2, 4096),
+                    (place.full[3].round() as u32).clamp(2, 4096),
+                );
+                let img = texts.get(clip.id, style, size);
+                key.push((
+                    clip.id,
+                    crate::text::style_key(style, size) ^ look.key().rotate_left(7),
+                ));
+                ready.push((clip.id, place, look, Some(img)));
+                continue;
+            }
             let path = scene.proxies.get(clip.path()).unwrap_or(clip.path());
             if layers.get(&clip.id).is_some_and(|l| l.opened != *path) {
                 layers.remove(&clip.id); // a proxy just became ready (or was switched off)
@@ -301,9 +318,12 @@ fn video_thread(
             }
             key.push((
                 clip.id,
-                ft.to_bits() ^ ((fw as u64) << 40) ^ ((fh as u64) << 20),
+                ft.to_bits()
+                    ^ ((fw as u64) << 40)
+                    ^ ((fh as u64) << 20)
+                    ^ look.key().rotate_left(7),
             ));
-            ready.push((clip.id, place));
+            ready.push((clip.id, place, look, None));
         }
 
         if shown_key.as_ref() != Some(&key) {
@@ -312,10 +332,12 @@ fn video_thread(
             for px in canvas_px.chunks_exact_mut(4) {
                 px.copy_from_slice(&[r, g, b, 255]);
             }
-            for (id, place) in &ready {
+            for (id, place, look, text) in &ready {
                 let clip = active.iter().find(|c| c.id == *id).unwrap();
-                if let Some((_, _, _, img)) = &layers[id].cached {
-                    blit(&mut canvas_px, canvas, img, place, &clip.transform);
+                if let Some(img) = text {
+                    blit(&mut canvas_px, canvas, img, place, &clip.transform, look);
+                } else if let Some((_, _, _, img)) = &layers[id].cached {
+                    blit(&mut canvas_px, canvas, img, place, &clip.transform, look);
                 }
             }
             *out.lock().unwrap() = Some(Frame {
@@ -334,13 +356,77 @@ fn video_thread(
     }
 }
 
-/// Draws one layer onto the canvas: crop, flip and opacity.
+/// How a layer looks at one moment, besides where it is.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Look {
+    /// Opacity factor (fades), on top of the transform's opacity.
+    pub alpha: f32,
+    pub color: crate::model::ColorAdjust,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            alpha: 1.0,
+            color: Default::default(),
+        }
+    }
+}
+
+impl Look {
+    pub fn of(clip: &Clip, t: f64) -> Self {
+        Self {
+            alpha: clip.picture_at(t),
+            color: clip.color,
+        }
+    }
+
+    fn key(&self) -> u64 {
+        let c = &self.color;
+        [
+            self.alpha,
+            c.brightness,
+            c.contrast,
+            c.saturation,
+            c.temperature,
+        ]
+        .iter()
+        .fold(0u64, |h, v| h.rotate_left(11) ^ v.to_bits() as u64)
+    }
+}
+
+/// Colour correction of one pixel (0–255 RGB), matching the export's
+/// colorchannelmixer (temperature) then eq (brightness, contrast, saturation).
+fn grade(px: [u8; 3], look: &Look, (gr, gb): (f32, f32)) -> [f32; 3] {
+    let c = &look.color;
+    let mut r = px[0] as f32 / 255.0 * gr;
+    let mut g = px[1] as f32 / 255.0;
+    let mut b = px[2] as f32 / 255.0 * gb;
+    // Luma (BT.601, like eq works on Y) gets brightness and contrast; the
+    // colour difference is scaled by the saturation.
+    let y = 0.299 * r + 0.587 * g + 0.114 * b;
+    let ny = (y - 0.5) * c.contrast + 0.5 + c.brightness;
+    let s = c.saturation;
+    r = ny + (r - y) * s;
+    g = ny + (g - y) * s;
+    b = ny + (b - y) * s;
+    let l = 255.0;
+    [
+        (r * l).clamp(0.0, 255.0),
+        (g * l).clamp(0.0, 255.0),
+        (b * l).clamp(0.0, 255.0),
+    ]
+}
+
+/// Draws one layer onto the canvas: crop, flip, opacity (including the
+/// image's own transparency), colour and fades.
 pub fn blit(
     canvas: &mut [u8],
     size: (u32, u32),
     img: &RgbaFrame,
     place: &crate::model::Placement,
     tr: &crate::model::Transform,
+    look: &Look,
 ) {
     let (cw, ch) = (size.0 as i64, size.1 as i64);
     let [fx, fy, fw, fh] = place.full;
@@ -355,7 +441,12 @@ pub fn blit(
     // The image may be stored smaller than its on-canvas size (zoom cap).
     let sx = img.width as f32 / fw;
     let sy = img.height as f32 / fh;
-    let alpha = (tr.opacity.clamp(0.0, 1.0) * 256.0) as u32;
+    let alpha = ((tr.opacity * look.alpha).clamp(0.0, 1.0) * 256.0) as u32;
+    if alpha == 0 {
+        return;
+    }
+    let plain = look.color.is_neutral();
+    let gains = look.color.temperature_gains();
     let (iw, ih) = (img.width as i64, img.height as i64);
     for y in y0..y1 {
         let mut iy = ((y as f32 + 0.5 - fy) * sy) as i64;
@@ -372,13 +463,26 @@ pub fn blit(
             }
             let ix = ix.clamp(0, iw - 1) as usize * 4;
             let d = x as usize * 4;
-            if alpha >= 256 {
-                dst_row[d..d + 3].copy_from_slice(&src_row[ix..ix + 3]);
+            let a = (alpha * (src_row[ix + 3] as u32 + 1)) >> 8;
+            if a == 0 {
+                continue;
+            }
+            if plain {
+                if a >= 256 {
+                    dst_row[d..d + 3].copy_from_slice(&src_row[ix..ix + 3]);
+                } else {
+                    for c in 0..3 {
+                        let s = src_row[ix + c] as u32;
+                        let o = dst_row[d + c] as u32;
+                        dst_row[d + c] = ((s * a + o * (256 - a)) >> 8) as u8;
+                    }
+                }
             } else {
+                let px = grade([src_row[ix], src_row[ix + 1], src_row[ix + 2]], look, gains);
+                let af = a.min(256) as f32 / 256.0;
                 for c in 0..3 {
-                    let s = src_row[ix + c] as u32;
-                    let o = dst_row[d + c] as u32;
-                    dst_row[d + c] = ((s * alpha + o * (256 - alpha)) >> 8) as u8;
+                    let o = dst_row[d + c] as f32;
+                    dst_row[d + c] = (px[c] * af + o * (1.0 - af)).round() as u8;
                 }
             }
         }
@@ -699,7 +803,14 @@ mod tests {
             full: [5.0, 5.0, 10.0, 10.0],
             visible: [7.0, 5.0, 8.0, 10.0],
         };
-        blit(&mut canvas, size, &img, &place, &Transform::default());
+        blit(
+            &mut canvas,
+            size,
+            &img,
+            &place,
+            &Transform::default(),
+            &Look::default(),
+        );
         assert_eq!(
             px(&canvas, 40, 6, 8),
             [0, 0, 0],
@@ -717,7 +828,7 @@ mod tests {
             full: [30.0, 0.0, 10.0, 10.0],
             visible: [30.0, 0.0, 10.0, 10.0],
         };
-        blit(&mut canvas, size, &white, &p, &half);
+        blit(&mut canvas, size, &white, &p, &half, &Look::default());
         let c = px(&canvas, 40, 35, 5);
         assert!(
             (126..=129).contains(&c[0]),
@@ -733,7 +844,14 @@ mod tests {
             full: [-2.0, -2.0, 4.0, 4.0],
             visible: [-2.0, -2.0, 4.0, 4.0],
         };
-        blit(&mut canvas, (8, 8), &img, &place, &Transform::default());
+        blit(
+            &mut canvas,
+            (8, 8),
+            &img,
+            &place,
+            &Transform::default(),
+            &Look::default(),
+        );
         assert_eq!(px(&canvas, 8, 1, 1), [9, 9, 9]);
         assert_eq!(px(&canvas, 8, 2, 2), [0, 0, 0]);
     }

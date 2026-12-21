@@ -40,6 +40,11 @@ videos are never touched.
 - Crop from a clip's right-click menu, with handles right on the preview.
 - Volume, fade in and fade out per clip, with waveforms on the timeline.
 - Speed from 0.25× to 4× per clip. The sound keeps its normal pitch.
+- Text: click the Text tile to add a title at the playhead. Pick any font installed on your
+  PC, its size, colour and outline, and drag it around in the preview.
+- Transitions: fade the picture in and out, and cross-fade between clips on the main track.
+  On the main track, fades go to the background colour (black unless you change it).
+- Colour: brightness, contrast, saturation and temperature per clip.
 - Canvas shapes: source, 16:9, 9:16 (Shorts/TikTok), 1:1, 4:5, 4:3 and 21:9, plus a background
   colour.
 - Resize any area (media, preview, clip settings, timeline) by dragging the gaps between them.
@@ -75,6 +80,7 @@ videos are never touched.
 | S | Split at the playhead |
 | Delete | Delete selected clips |
 | Ctrl+D | Detach audio |
+| T | Add text |
 | I / O | Mark in / out (Alt+X clears them) |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+S / Ctrl+Shift+S | Save / save as |
@@ -83,10 +89,11 @@ videos are never touched.
 | Ctrl+mouse wheel | Zoom the timeline |
 | Enter or Esc | Finish cropping |
 
+You can change any of these under Project → Keyboard shortcuts.
+
 ## Coming next
 
-Text, transitions (cross-fade, fade from and to black), colour adjustments and custom
-shortcuts.
+More polish based on feedback. Ideas are welcome (see below).
 
 ## Problems or ideas
 

@@ -129,7 +129,7 @@ impl ProjectFile {
     /// Every media path the project refers to, without duplicates.
     pub fn all_paths(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = self.media.clone();
-        for c in self.timeline.all_clips() {
+        for c in self.timeline.all_clips().filter(|c| !c.is_text()) {
             if !out.contains(&c.path) {
                 out.push(c.path.clone());
             }
@@ -223,8 +223,13 @@ fn attach(loaded: &mut Loaded) {
     {
         max_id = max_id.max(t.id);
     }
+    let canvas = loaded.file.canvas.map_or((1920, 1080), |c| c.size());
     for c in loaded.file.timeline.all_clips_mut() {
         max_id = max_id.max(c.id);
+        if c.is_text() {
+            c.media = crate::model::text_media(canvas);
+            continue;
+        }
         c.media = match loaded.media.iter().find(|m| m.path == c.path) {
             Some(m) => m.clone(),
             // Placeholder: keeps the clip's length so the timeline stays intact.

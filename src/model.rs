@@ -57,6 +57,93 @@ impl Default for Transform {
     }
 }
 
+/// Colour correction of a clip. Neutral values change nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorAdjust {
+    /// Added to the brightness, -0.5 to 0.5.
+    pub brightness: f32,
+    /// 1 = unchanged, 0.5 to 2.
+    pub contrast: f32,
+    /// 1 = unchanged, 0 = grey, up to 2.
+    pub saturation: f32,
+    /// -1 = cool (blue) to 1 = warm (orange).
+    pub temperature: f32,
+}
+
+impl Default for ColorAdjust {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            temperature: 0.0,
+        }
+    }
+}
+
+impl ColorAdjust {
+    pub fn is_neutral(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Red and blue gains for the temperature; green stays.
+    pub fn temperature_gains(&self) -> (f32, f32) {
+        let k = self.temperature.clamp(-1.0, 1.0) * 0.18;
+        (1.0 + k, 1.0 - k)
+    }
+}
+
+/// A text clip's content and look. It renders onto a transparent layer the
+/// size of the canvas; the clip's transform moves it around.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextStyle {
+    pub content: String,
+    /// Font family name; empty = the built-in font.
+    pub font: String,
+    /// Letter height in pixels on a 1080-pixel-tall canvas.
+    pub size: f32,
+    pub color: [u8; 4],
+    /// Outline width in pixels on a 1080-pixel-tall canvas; 0 = none.
+    pub outline: f32,
+    pub outline_color: [u8; 4],
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            content: "Your text".into(),
+            font: String::new(),
+            size: 96.0,
+            color: [255, 255, 255, 255],
+            outline: 6.0,
+            outline_color: [0, 0, 0, 255],
+        }
+    }
+}
+
+/// Path stored for text clips; they have no file.
+pub const TEXT_PATH: &str = "<text>";
+
+/// Stand-in media for text clips: a still "image" the size of the canvas.
+pub fn text_media(canvas: (u32, u32)) -> Arc<MediaInfo> {
+    Arc::new(MediaInfo {
+        path: PathBuf::from(TEXT_PATH),
+        container: "image2".into(),
+        duration_s: 0.0,
+        bitrate_kbps: None,
+        video: Some(crate::probe::VideoInfo {
+            codec: "text".into(),
+            width: canvas.0,
+            height: canvas.1,
+            fps: 30.0,
+            variable_frame_rate: false,
+        }),
+        audio: None,
+    })
+}
+
 /// Where a layer lands on the canvas, in canvas pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placement {
@@ -125,6 +212,22 @@ pub struct Clip {
     /// Playback speed: 2.0 plays twice as fast (and lasts half as long).
     #[serde(default = "one_f64")]
     pub speed: f64,
+    #[serde(default, skip_serializing_if = "ColorAdjust::is_neutral")]
+    pub color: ColorAdjust,
+    /// Picture fades in and out, in seconds.
+    #[serde(default)]
+    pub picture_fade_in: f64,
+    #[serde(default)]
+    pub picture_fade_out: f64,
+    /// Main track only: seconds this clip overlaps the previous one,
+    /// cross-fading from it.
+    #[serde(default)]
+    pub xfade: f64,
+    /// Set by the main track layout: how long the next clip fades over this one.
+    #[serde(skip)]
+    pub xfade_out: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<TextStyle>,
 }
 
 fn one_f64() -> f64 {
@@ -157,7 +260,47 @@ impl Clip {
             fade_out: 0.0,
             audio_muted: false,
             speed: 1.0,
+            color: ColorAdjust::default(),
+            picture_fade_in: 0.0,
+            picture_fade_out: 0.0,
+            xfade: 0.0,
+            xfade_out: 0.0,
+            text: None,
         }
+    }
+
+    pub fn new_text(canvas: (u32, u32), style: TextStyle) -> Self {
+        let mut c = Self::new(text_media(canvas));
+        c.text = Some(style);
+        c
+    }
+
+    pub fn is_text(&self) -> bool {
+        self.text.is_some()
+    }
+
+    /// Audio fades including any cross-fade with the neighbours.
+    pub fn audio_fade_in(&self) -> f64 {
+        self.fade_in.max(self.xfade)
+    }
+
+    pub fn audio_fade_out(&self) -> f64 {
+        self.fade_out.max(self.xfade_out)
+    }
+
+    /// Picture opacity factor at timeline time `t`, from the picture fades
+    /// and a cross-fade. On the main track the picture fades to the
+    /// background colour (black unless changed).
+    pub fn picture_at(&self, t: f64) -> f32 {
+        let ramp = |x: f64, d: f64| {
+            if d > 0.0 {
+                (x / d).clamp(0.0, 1.0) as f32
+            } else {
+                1.0
+            }
+        };
+        ramp(t - self.start, self.picture_fade_in.max(self.xfade))
+            * ramp(self.end() - t, self.picture_fade_out)
     }
 
     /// Length on the timeline.
@@ -201,11 +344,12 @@ impl Clip {
     /// Audio gain at timeline time `t`, with fades.
     pub fn gain_at(&self, t: f64) -> f32 {
         let mut g = self.volume;
-        if self.fade_in > 0.0 {
-            g *= ((t - self.start) / self.fade_in).clamp(0.0, 1.0) as f32;
+        let (fi, fo) = (self.audio_fade_in(), self.audio_fade_out());
+        if fi > 0.0 {
+            g *= ((t - self.start) / fi).clamp(0.0, 1.0) as f32;
         }
-        if self.fade_out > 0.0 {
-            g *= ((self.end() - t) / self.fade_out).clamp(0.0, 1.0) as f32;
+        if fo > 0.0 {
+            g *= ((self.end() - t) / fo).clamp(0.0, 1.0) as f32;
         }
         g
     }
@@ -264,12 +408,31 @@ impl Track {
         self.clips.sort_by(|a, b| a.start.total_cmp(&b.start));
     }
 
-    /// Back-to-back layout for the magnetic main track.
+    /// Back-to-back layout for the magnetic main track. A cross-fade pulls
+    /// a clip back over the end of the previous one.
     fn compact(&mut self) {
         let mut t = 0.0;
+        let mut prev_len: f64 = 0.0;
+        for (i, c) in self.clips.iter_mut().enumerate() {
+            if i == 0 {
+                c.xfade = 0.0;
+            } else {
+                c.xfade = c.xfade.clamp(0.0, prev_len.min(c.duration()));
+            }
+            c.start = t - c.xfade;
+            t = c.end();
+            prev_len = c.duration();
+        }
+        for i in 0..self.clips.len() {
+            self.clips[i].xfade_out = self.clips.get(i + 1).map_or(0.0, |n| n.xfade);
+        }
+    }
+
+    /// Clears cross-fades and stale derived values (for non-main tracks).
+    fn clear_xfades(&mut self) {
         for c in &mut self.clips {
-            c.start = t;
-            t += c.duration();
+            c.xfade = 0.0;
+            c.xfade_out = 0.0;
         }
     }
 }
@@ -388,6 +551,9 @@ impl Timeline {
         for t in self.video.iter_mut().chain(self.audio.iter_mut()) {
             t.sort();
         }
+        for t in self.video.iter_mut().skip(1).chain(self.audio.iter_mut()) {
+            t.clear_xfades();
+        }
         self.video[0].compact();
     }
 
@@ -396,7 +562,7 @@ impl Timeline {
         self.video
             .iter()
             .filter(|tr| !tr.hidden)
-            .filter_map(|tr| tr.clips.iter().find(|c| c.contains(t)))
+            .flat_map(|tr| tr.clips.iter().filter(move |c| c.contains(t)))
             .filter(|c| c.media.video.is_some())
             .collect()
     }
@@ -451,6 +617,11 @@ impl Timeline {
         };
         self.place(clip, kind, track);
         id
+    }
+
+    /// Puts an already-made clip on a track (the next free one if taken).
+    pub fn place_clip(&mut self, clip: Clip, kind: TrackKind, track: usize) {
+        self.place(clip, kind, track);
     }
 
     fn place(&mut self, mut clip: Clip, kind: TrackKind, track: usize) {
@@ -576,9 +747,12 @@ impl Timeline {
         right.src_in = clip.src_at(t);
         right.start = t;
         right.fade_in = 0.0;
+        right.picture_fade_in = 0.0;
+        right.xfade = 0.0;
         let left = self.get_mut(r).unwrap();
         left.src_out = left.src_at(t);
         left.fade_out = 0.0;
+        left.picture_fade_out = 0.0;
         self.tracks_mut(r.kind)[r.track]
             .clips
             .insert(r.clip + 1, right);
@@ -682,6 +856,7 @@ impl Timeline {
                     if e - s < 1e-3 {
                         return None;
                     }
+                    let c_end = c.end();
                     let mut c = c.clone();
                     let cut_front = s - c.start;
                     c.src_in += cut_front * c.speed;
@@ -690,6 +865,9 @@ impl Timeline {
                     let d = c.duration();
                     c.fade_in = (c.fade_in - cut_front).max(0.0).min(d);
                     c.fade_out = c.fade_out.min(d);
+                    c.picture_fade_in = (c.picture_fade_in - cut_front).max(0.0).min(d);
+                    c.picture_fade_out = (c.picture_fade_out - (c_end - e)).max(0.0).min(d);
+                    c.xfade = (c.xfade - cut_front).max(0.0);
                     Some(c)
                 })
                 .collect();
