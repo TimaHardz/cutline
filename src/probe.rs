@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use ffmpeg_next as ffmpeg;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MediaInfo {
     pub path: PathBuf,
     pub container: String,
@@ -14,7 +14,7 @@ pub struct MediaInfo {
     pub audio: Option<AudioInfo>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VideoInfo {
     pub codec: String,
     pub width: u32,
@@ -23,11 +23,40 @@ pub struct VideoInfo {
     pub variable_frame_rate: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AudioInfo {
     pub codec: String,
     pub sample_rate: u32,
     pub channels: u16,
+}
+
+impl MediaInfo {
+    /// A still image (PNG, JPG, WebP…) rather than a video or audio file.
+    pub fn is_image(&self) -> bool {
+        self.audio.is_none() && (self.container == "image2" || self.container.ends_with("_pipe"))
+    }
+
+    /// Short format label for the UI, e.g. "MP4".
+    pub fn format_label(&self) -> String {
+        self.path
+            .extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_else(|| {
+                self.container
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .to_uppercase()
+            })
+    }
+
+    pub fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 
 pub fn probe(path: &Path) -> Result<MediaInfo, String> {

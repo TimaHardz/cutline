@@ -11,8 +11,14 @@ The app checks for new versions on startup and updates itself with one click.
 
 ## Status
 
-v0.1: app shell, media import with probing (drag and drop or Import), auto-update.
-Next: timeline, preview, split/trim and MP4 export.
+v0.2: timeline with split, trim and delete; real-time preview with audio; undo/redo;
+MP4 export (x264 or AMD GPU) with a live file size estimate and target-size mode.
+
+Shortcuts: Space or K play/pause, L play, J back 5 s, S split, Delete remove clip,
+←/→ one frame (Shift: 1 s), Home/End, Ctrl+Z / Ctrl+Y, Ctrl+E export.
+Ctrl+mouse wheel zooms the timeline. Drag a clip's edge to trim it.
+
+Next: multiple tracks, crop and transform, audio mixing, project save/load.
 
 ## Building
 

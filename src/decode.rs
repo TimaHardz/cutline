@@ -1,0 +1,350 @@
+//! Sequential readers for one source file: video frames as RGBA, audio as
+//! interleaved stereo f32. Used by the preview; the exporter uses the FFmpeg CLI.
+
+use std::path::{Path, PathBuf};
+
+use ffmpeg::format::{sample::Type as SampleType, Pixel, Sample};
+use ffmpeg::software::{resampling, scaling};
+use ffmpeg::{ChannelLayout, Rational};
+use ffmpeg_next as ffmpeg;
+
+const AV_TIME_BASE: f64 = ffmpeg::ffi::AV_TIME_BASE as f64;
+
+fn seconds(r: Rational) -> f64 {
+    if r.denominator() == 0 {
+        0.0
+    } else {
+        f64::from(r.numerator()) / f64::from(r.denominator())
+    }
+}
+
+/// Opens `path` and returns the input plus the index, time base and start
+/// offset (seconds) of its best stream of `kind`.
+fn open_stream(
+    path: &Path,
+    kind: ffmpeg::media::Type,
+) -> Result<(ffmpeg::format::context::Input, usize, f64, f64), String> {
+    let input = ffmpeg::format::input(path).map_err(|e| e.to_string())?;
+    let stream = input.streams().best(kind).ok_or("no stream")?;
+    let tb = seconds(stream.time_base());
+    let start = match stream.start_time() {
+        ts if ts == ffmpeg::ffi::AV_NOPTS_VALUE => 0.0,
+        ts => ts as f64 * tb,
+    };
+    let index = stream.index();
+    Ok((input, index, tb, start))
+}
+
+fn decoder_for(
+    input: &ffmpeg::format::context::Input,
+    index: usize,
+) -> Result<ffmpeg::codec::context::Context, String> {
+    let stream = input.stream(index).ok_or("stream vanished")?;
+    let mut ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+        .map_err(|e| e.to_string())?;
+    // Use every core: 1440p60 H.264 needs it for smooth playback.
+    #[allow(clippy::needless_update)] // older FFmpeg versions have an extra field
+    ctx.set_threading(ffmpeg::codec::threading::Config {
+        kind: ffmpeg::codec::threading::Type::Frame,
+        count: 0,
+        ..Default::default()
+    });
+    Ok(ctx)
+}
+
+pub struct RgbaFrame {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+pub struct VideoReader {
+    pub path: PathBuf,
+    input: ffmpeg::format::context::Input,
+    index: usize,
+    decoder: ffmpeg::decoder::Video,
+    tb: f64,
+    start: f64,
+    pub fps: f64,
+    still: bool,
+    scaler: Option<(u32, u32, Pixel, scaling::Context)>,
+    out_size: (u32, u32),
+    last: Option<(f64, ffmpeg::frame::Video)>,
+    eof: bool,
+}
+
+impl VideoReader {
+    /// `max_size` bounds the RGBA output; frames are scaled down to fit.
+    pub fn open(path: &Path, max_size: (u32, u32), still: bool) -> Result<Self, String> {
+        let (input, index, tb, start) = open_stream(path, ffmpeg::media::Type::Video)?;
+        let stream = input.stream(index).ok_or("stream vanished")?;
+        let fps = match seconds(stream.avg_frame_rate()) {
+            f if f > 0.0 => f,
+            _ => 30.0,
+        };
+        let decoder = decoder_for(&input, index)?
+            .decoder()
+            .video()
+            .map_err(|e| e.to_string())?;
+        let (w, h) = (decoder.width().max(2), decoder.height().max(2));
+        let scale = (max_size.0 as f64 / w as f64)
+            .min(max_size.1 as f64 / h as f64)
+            .min(1.0);
+        let out_size = (
+            ((w as f64 * scale) as u32).max(2) & !1,
+            ((h as f64 * scale) as u32).max(2) & !1,
+        );
+        Ok(Self {
+            path: path.to_path_buf(),
+            input,
+            index,
+            decoder,
+            tb,
+            start,
+            fps,
+            still,
+            scaler: None,
+            out_size,
+            last: None,
+            eof: false,
+        })
+    }
+
+    fn seek(&mut self, src_t: f64) {
+        let ts = ((src_t + self.start) * AV_TIME_BASE) as i64;
+        let _ = self.input.seek(ts, ..ts);
+        self.decoder.flush();
+        self.last = None;
+        self.eof = false;
+    }
+
+    /// Decodes the next frame. Returns its source time in seconds.
+    fn decode_next(&mut self) -> Option<f64> {
+        let mut frame = ffmpeg::frame::Video::empty();
+        loop {
+            if self.decoder.receive_frame(&mut frame).is_ok() {
+                let pts = frame.timestamp().or(frame.pts()).unwrap_or(0);
+                let t = pts as f64 * self.tb - self.start;
+                self.last = Some((t, frame));
+                return Some(t);
+            }
+            if self.eof {
+                return None;
+            }
+            let mut got_packet = false;
+            for (stream, packet) in self.input.packets() {
+                if stream.index() == self.index {
+                    let _ = self.decoder.send_packet(&packet);
+                    got_packet = true;
+                    break;
+                }
+            }
+            if !got_packet {
+                self.eof = true;
+                let _ = self.decoder.send_eof();
+            }
+        }
+    }
+
+    /// Positions the reader on the frame showing at `src_t`. Returns false if
+    /// there is no frame at all.
+    pub fn goto(&mut self, src_t: f64) -> bool {
+        if self.still {
+            return self.last.is_some() || self.decode_next().is_some();
+        }
+        let half = 0.5 / self.fps;
+        if let Some((t, _)) = &self.last {
+            let t = *t;
+            if src_t + half >= t && src_t < t + half {
+                return true; // already showing it
+            }
+            // Backwards, or far ahead: decoding forward would be slower than seeking.
+            if src_t < t || src_t > t + 3.0 {
+                self.seek(src_t);
+            }
+        } else {
+            self.seek(src_t);
+        }
+        loop {
+            match self.decode_next() {
+                Some(t) if t + half >= src_t => return true,
+                Some(_) => continue,
+                None => return self.last.is_some(),
+            }
+        }
+    }
+
+    pub fn current_time(&self) -> Option<f64> {
+        self.last.as_ref().map(|(t, _)| *t)
+    }
+
+    /// Converts the current frame to RGBA.
+    pub fn rgba(&mut self) -> Option<RgbaFrame> {
+        let (_, frame) = self.last.as_ref()?;
+        let (fw, fh, fmt) = (frame.width(), frame.height(), frame.format());
+        let stale = !matches!(&self.scaler, Some((w, h, f, _)) if (*w, *h, *f) == (fw, fh, fmt));
+        if stale {
+            let ctx = scaling::Context::get(
+                fmt,
+                fw,
+                fh,
+                Pixel::RGBA,
+                self.out_size.0,
+                self.out_size.1,
+                scaling::Flags::BILINEAR,
+            )
+            .ok()?;
+            self.scaler = Some((fw, fh, fmt, ctx));
+        }
+        let (_, _, _, scaler) = self.scaler.as_mut()?;
+        let mut out = ffmpeg::frame::Video::empty();
+        scaler.run(frame, &mut out).ok()?;
+        let (w, h) = (out.width() as usize, out.height() as usize);
+        let stride = out.stride(0);
+        let data = out.data(0);
+        let mut pixels = Vec::with_capacity(w * h * 4);
+        for row in 0..h {
+            pixels.extend_from_slice(&data[row * stride..row * stride + w * 4]);
+        }
+        Some(RgbaFrame {
+            width: w,
+            height: h,
+            pixels,
+        })
+    }
+}
+
+/// Audio decoded to interleaved stereo f32 at a fixed output rate.
+pub struct AudioReader {
+    input: ffmpeg::format::context::Input,
+    index: usize,
+    decoder: ffmpeg::decoder::Audio,
+    tb: f64,
+    start: f64,
+    rate: u32,
+    resampler: Option<resampling::Context>,
+    eof: bool,
+}
+
+impl AudioReader {
+    pub fn open(path: &Path, rate: u32) -> Result<Self, String> {
+        let (input, index, tb, start) = open_stream(path, ffmpeg::media::Type::Audio)?;
+        let decoder = decoder_for(&input, index)?
+            .decoder()
+            .audio()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            input,
+            index,
+            decoder,
+            tb,
+            start,
+            rate,
+            resampler: None,
+            eof: false,
+        })
+    }
+
+    pub fn seek(&mut self, src_t: f64) {
+        let ts = ((src_t + self.start) * AV_TIME_BASE) as i64;
+        let _ = self.input.seek(ts, ..ts);
+        self.decoder.flush();
+        self.resampler = None;
+        self.eof = false;
+    }
+
+    /// Next decoded chunk: (source time of its first sample, stereo samples).
+    pub fn next_chunk(&mut self) -> Option<(f64, Vec<f32>)> {
+        let mut frame = ffmpeg::frame::Audio::empty();
+        loop {
+            if self.decoder.receive_frame(&mut frame).is_ok() {
+                let pts = frame.timestamp().or(frame.pts()).unwrap_or(0);
+                let t = pts as f64 * self.tb - self.start;
+                if frame.channel_layout().is_empty() {
+                    frame.set_channel_layout(ChannelLayout::default(frame.channels() as i32));
+                }
+                if self.resampler.is_none() {
+                    self.resampler = frame
+                        .resampler(
+                            Sample::F32(SampleType::Packed),
+                            ChannelLayout::STEREO,
+                            self.rate,
+                        )
+                        .ok();
+                }
+                let resampler = self.resampler.as_mut()?;
+                let mut out = ffmpeg::frame::Audio::empty();
+                if resampler.run(&frame, &mut out).is_err() {
+                    continue;
+                }
+                let n = out.samples() * 2;
+                let bytes = &out.data(0)[..n * 4];
+                let samples = bytes
+                    .chunks_exact(4)
+                    .map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect();
+                return Some((t, samples));
+            }
+            if self.eof {
+                return None;
+            }
+            let mut got_packet = false;
+            for (stream, packet) in self.input.packets() {
+                if stream.index() == self.index {
+                    let _ = self.decoder.send_packet(&packet);
+                    got_packet = true;
+                    break;
+                }
+            }
+            if !got_packet {
+                self.eof = true;
+                let _ = self.decoder.send_eof();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Playback speed check: set CUTLINE_BENCH to a video file and run with
+    /// `cargo test --release bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_playback() {
+        let Ok(path) = std::env::var("CUTLINE_BENCH") else {
+            return;
+        };
+        ffmpeg::init().unwrap();
+        let mut r = VideoReader::open(Path::new(&path), (1280, 720), false).unwrap();
+        let fps = r.fps;
+        let frames = (fps * 8.0) as usize;
+        let start = std::time::Instant::now();
+        for i in 0..frames {
+            assert!(r.goto(i as f64 / fps));
+            r.rgba().unwrap();
+        }
+        let el = start.elapsed().as_secs_f64();
+        eprintln!(
+            "{frames} frames in {el:.2}s = {:.0} fps (needs {fps:.0})",
+            frames as f64 / el
+        );
+
+        let start = std::time::Instant::now();
+        for t in [7.0, 1.5, 5.25, 0.2, 9.0] {
+            assert!(r.goto(t));
+            let got = r.current_time().unwrap();
+            assert!((got - t).abs() <= 1.0 / fps + 1e-6, "asked {t} got {got}");
+        }
+        eprintln!(
+            "5 random seeks: {:.0} ms each",
+            start.elapsed().as_secs_f64() * 200.0
+        );
+
+        let mut a = AudioReader::open(Path::new(&path), 48000).unwrap();
+        a.seek(2.0);
+        let (t0, s) = a.next_chunk().unwrap();
+        assert!(t0 <= 2.0 + 0.05 && !s.is_empty(), "audio t0 {t0}");
+    }
+}
