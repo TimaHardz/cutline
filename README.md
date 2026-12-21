@@ -23,11 +23,14 @@ videos are never touched.
 **Editing**
 - Import videos, audio and images by dropping them on the window or with the Import tile.
   Long, high-bitrate recordings (like 2-hour OBS 1440p60 files) open quickly.
+- Big recordings get a light 540p proxy in the background, so the preview plays smoothly.
+  Export always uses the originals. Turn proxies off or clear them in the Project panel.
 - Timeline with a main track, overlay video tracks (picture-in-picture) and audio tracks.
   Drag files from the media bin onto any track.
 - Split, trim by dragging clip edges, move clips between tracks, detach audio, delete.
   Edges snap to other clips and the playhead.
 - Select several files or clips by dragging a box around them, or with Ctrl/Shift-click.
+  Drag any selected clip to move the whole selection together.
 - Hide, mute or lock each track.
 - Unlimited undo and redo.
 
@@ -36,6 +39,7 @@ videos are never touched.
   over them to resize.
 - Crop from a clip's right-click menu, with handles right on the preview.
 - Volume, fade in and fade out per clip, with waveforms on the timeline.
+- Speed from 0.25× to 4× per clip. The sound keeps its normal pitch.
 - Canvas shapes: source, 16:9, 9:16 (Shorts/TikTok), 1:1, 4:5, 4:3 and 21:9, plus a background
   colour.
 - Resize any area (media, preview, clip settings, timeline) by dragging the gaps between them.
@@ -81,8 +85,8 @@ videos are never touched.
 
 ## Coming next
 
-Clip speed, text, transitions, colour adjustments, smoother editing of very long 1440p
-recordings, and custom shortcuts.
+Text, transitions (cross-fade, fade from and to black), colour adjustments and custom
+shortcuts.
 
 ## Problems or ideas
 

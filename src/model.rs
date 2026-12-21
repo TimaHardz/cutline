@@ -122,7 +122,16 @@ pub struct Clip {
     /// Video clip whose audio was detached (or muted).
     #[serde(default)]
     pub audio_muted: bool,
+    /// Playback speed: 2.0 plays twice as fast (and lasts half as long).
+    #[serde(default = "one_f64")]
+    pub speed: f64,
 }
+
+fn one_f64() -> f64 {
+    1.0
+}
+
+pub const SPEED_RANGE: std::ops::RangeInclusive<f64> = 0.25..=4.0;
 
 fn one() -> f32 {
     1.0
@@ -147,10 +156,17 @@ impl Clip {
             fade_in: 0.0,
             fade_out: 0.0,
             audio_muted: false,
+            speed: 1.0,
         }
     }
 
+    /// Length on the timeline.
     pub fn duration(&self) -> f64 {
+        (self.src_out - self.src_in) / self.speed
+    }
+
+    /// Length of the used part of the source file.
+    pub fn src_duration(&self) -> f64 {
         self.src_out - self.src_in
     }
 
@@ -167,7 +183,7 @@ impl Clip {
     }
 
     pub fn src_at(&self, t: f64) -> f64 {
-        self.src_in + (t - self.start)
+        self.src_in + (t - self.start) * self.speed
     }
 
     fn max_src_out(&self) -> f64 {
@@ -486,6 +502,67 @@ impl Timeline {
         self.find(id)
     }
 
+    /// Shifts several clips in time by the same amount, each staying on its
+    /// own track. Selected main-track clips travel together as one block and
+    /// are dropped back into the main track where that block lands.
+    pub fn move_group(&mut self, ids: &[u64], delta: f64) {
+        let refs: Vec<ClipRef> = ids.iter().filter_map(|&id| self.find(id)).collect();
+        if refs.is_empty() {
+            return;
+        }
+        // Nothing may move before 0.
+        let earliest = refs
+            .iter()
+            .filter_map(|&r| self.get(r))
+            .map(|c| c.start)
+            .fold(f64::MAX, f64::min);
+        let delta = delta.max(-earliest);
+
+        // Take every moving clip out first, so they can't collide with
+        // each other's old positions.
+        let mut block = Vec::new();
+        let mut loose = Vec::new();
+        for kind in [TrackKind::Video, TrackKind::Audio] {
+            for (ti, track) in self.tracks_mut(kind).iter_mut().enumerate() {
+                let mut i = 0;
+                while i < track.clips.len() {
+                    if ids.contains(&track.clips[i].id) {
+                        let c = track.clips.remove(i);
+                        if Self::is_main(kind, ti) {
+                            block.push(c);
+                        } else {
+                            loose.push((kind, ti, c));
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        let block_start = block.first().map(|c| c.start + delta);
+        self.normalize();
+
+        if let Some(at) = block_start {
+            let main = &mut self.video[0];
+            let pos = main
+                .clips
+                .iter()
+                .position(|c| c.start + c.duration() / 2.0 > at)
+                .unwrap_or(main.clips.len());
+            for (k, c) in block.into_iter().enumerate() {
+                main.clips.insert(pos + k, c);
+            }
+            self.normalize();
+        }
+
+        loose.sort_by(|a, b| a.2.start.total_cmp(&b.2.start));
+        for (kind, track, mut c) in loose {
+            c.start = (c.start + delta).max(0.0);
+            self.place(c, kind, track);
+        }
+        self.drop_empty_tracks();
+    }
+
     /// Splits the clip at `t`. Returns false if `t` is within `min_len` of an edge.
     pub fn split(&mut self, r: ClipRef, t: f64, min_len: f64) -> bool {
         let Some(clip) = self.get(r) else {
@@ -519,12 +596,12 @@ impl Timeline {
             self.tracks(r.kind)[r.track].clips[r.clip - 1].end()
         };
         let Some(c) = self.get_mut(r) else { return };
-        let mut src_in = new_src_in.clamp(0.0, c.src_out - min_len);
+        let mut src_in = new_src_in.clamp(0.0, c.src_out - min_len * c.speed);
         if !main {
             // Don't grow into the previous clip (or before 0).
-            let earliest = c.src_in - (c.start - prev_end);
+            let earliest = c.src_in - (c.start - prev_end) * c.speed;
             src_in = src_in.max(earliest);
-            c.start += src_in - c.src_in;
+            c.start += (src_in - c.src_in) / c.speed;
         }
         c.src_in = src_in;
         self.normalize();
@@ -541,8 +618,8 @@ impl Timeline {
                 .map_or(f64::MAX, |n| n.start)
         };
         let Some(c) = self.get_mut(r) else { return };
-        let out = new_src_out.clamp(c.src_in + min_len, c.max_src_out());
-        c.src_out = out.min(c.src_in + (next_start - c.start));
+        let out = new_src_out.clamp(c.src_in + min_len * c.speed, c.max_src_out());
+        c.src_out = out.min(c.src_in + (next_start - c.start) * c.speed);
         self.normalize();
     }
 
@@ -607,8 +684,8 @@ impl Timeline {
                     }
                     let mut c = c.clone();
                     let cut_front = s - c.start;
-                    c.src_in += cut_front;
-                    c.src_out = c.src_in + (e - s);
+                    c.src_in += cut_front * c.speed;
+                    c.src_out = c.src_in + (e - s) * c.speed;
                     c.start = s - t0;
                     let d = c.duration();
                     c.fade_in = (c.fade_in - cut_front).max(0.0).min(d);
@@ -636,6 +713,30 @@ impl Timeline {
             out = out.slice(start, out.duration());
         }
         out
+    }
+
+    /// Changes a clip's speed. Off the main track, a clip that would now run
+    /// into the next one is cut short at that clip.
+    pub fn set_speed(&mut self, r: ClipRef, speed: f64) {
+        let speed = speed.clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end());
+        let main = Self::is_main(r.kind, r.track);
+        let next_start = if main {
+            f64::MAX
+        } else {
+            self.tracks(r.kind)[r.track]
+                .clips
+                .get(r.clip + 1)
+                .map_or(f64::MAX, |n| n.start)
+        };
+        let Some(c) = self.get_mut(r) else { return };
+        c.speed = speed;
+        if c.end() > next_start {
+            c.src_out = c.src_in + (next_start - c.start) * speed;
+        }
+        let d = c.duration();
+        c.fade_in = c.fade_in.min(d);
+        c.fade_out = c.fade_out.min(d);
+        self.normalize();
     }
 
     /// Timeline times of every clip edge, for snapping.
@@ -870,5 +971,47 @@ mod tests {
         assert!(t.is_empty());
         assert!(h.redo(&mut t));
         assert_eq!(t.clip_count(), 1);
+    }
+
+    #[test]
+    fn speed_changes_length_and_ripples() {
+        let mut t = Timeline::default();
+        t.append(video("a.mp4", 10.0));
+        t.append(video("b.mp4", 4.0));
+        t.set_speed(main_ref(0), 2.0);
+        assert!((t.video[0].clips[0].duration() - 5.0).abs() < 1e-9);
+        assert!((t.video[0].clips[1].start - 5.0).abs() < 1e-9);
+        // Source position follows the speed.
+        assert!((t.video[0].clips[0].src_at(1.0) - 2.0).abs() < 1e-9);
+        t.set_speed(main_ref(1), 10.0);
+        assert_eq!(t.video[0].clips[1].speed, 4.0);
+        // Splitting keeps the speed on both halves.
+        assert!(t.split(main_ref(0), 2.5, 0.1));
+        assert_eq!(t.video[0].clips[0].speed, 2.0);
+        assert_eq!(t.video[0].clips[1].speed, 2.0);
+        assert!((t.video[0].clips[1].src_in - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn moves_a_group_together() {
+        let mut t = Timeline::default();
+        t.append(video("a.mp4", 4.0));
+        t.append(video("b.mp4", 4.0));
+        t.append(video("c.mp4", 4.0));
+        let o = t.insert(video("o.mp4", 2.0), TrackKind::Video, 1, 1.0);
+        let m = t.insert(sound("m.mp3", 3.0), TrackKind::Audio, 0, 2.0);
+        let a = t.video[0].clips[0].id;
+        // Overlay and music shift by the same 3 s.
+        t.move_group(&[o, m], 3.0);
+        assert!((t.get(t.find(o).unwrap()).unwrap().start - 4.0).abs() < 1e-9);
+        assert!((t.get(t.find(m).unwrap()).unwrap().start - 5.0).abs() < 1e-9);
+        // Can't go before 0: the earliest clip stops there, the rest keep spacing.
+        t.move_group(&[o, m], -10.0);
+        assert!(t.get(t.find(o).unwrap()).unwrap().start.abs() < 1e-9);
+        assert!((t.get(t.find(m).unwrap()).unwrap().start - 1.0).abs() < 1e-9);
+        // The first main clip, moved past the second, lands after it.
+        t.move_group(&[a, o], 5.0);
+        assert_eq!(t.video[0].clips[1].id, a);
+        assert!((t.get(t.find(o).unwrap()).unwrap().start - 5.0).abs() < 1e-9);
     }
 }

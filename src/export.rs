@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use crate::model::ClipRef;
 use crate::model::{Clip, Timeline};
 
 /// MP4 container overhead, measured at about 0.5–1%.
@@ -261,7 +263,7 @@ pub fn ffmpeg_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("ffmpeg"))
 }
 
-fn command(program: &Path) -> Command {
+pub(crate) fn command(program: &Path) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
@@ -307,6 +309,24 @@ pub struct Job {
 
 fn even(v: f32) -> i64 {
     ((v.round() as i64 + 1) & !1).max(2)
+}
+
+/// `atempo` filters for a speed change (each one handles 0.5–2×), keeping pitch.
+fn atempo(speed: f64) -> String {
+    let mut s = speed;
+    let mut out = String::new();
+    if (s - 1.0).abs() < 1e-6 {
+        return out;
+    }
+    while s > 2.0 {
+        out += ",atempo=2";
+        s /= 2.0;
+    }
+    while s < 0.5 {
+        out += ",atempo=0.5";
+        s /= 0.5;
+    }
+    out + &format!(",atempo={s:.6}")
 }
 
 /// Builds the FFmpeg arguments for one pass. `pass` is 0 for single-pass.
@@ -361,7 +381,12 @@ fn build_args(
         }
     }
     for clip in &inputs {
-        let dur = format!("{:.6}", clip.duration());
+        // Images last as long as the clip; videos read their source range.
+        let dur = if clip.media.is_image() {
+            format!("{:.6}", clip.duration())
+        } else {
+            format!("{:.6}", clip.src_duration())
+        };
         if clip.media.is_image() {
             args.extend(["-loop", "1", "-framerate", &fps, "-t", &dur].map(String::from));
         } else {
@@ -386,6 +411,9 @@ fn build_args(
         let [l, t, rr, bb] = tr.crop;
         let (vw, vh) = (even(p.visible[2]), even(p.visible[3]));
         let mut f = format!("[{i}:v:0]");
+        if !clip.media.is_image() && (clip.speed - 1.0).abs() > 1e-6 {
+            f += &format!("setpts=(PTS-STARTPTS)/{:.6},", clip.speed);
+        }
         if tr.flip_h {
             f += "hflip,";
         }
@@ -456,7 +484,8 @@ fn build_args(
             let i = input_of(clip);
             let delay = (clip.start * 1000.0).round() as i64;
             let mut f = format!(
-                "[{i}:a:0]aresample=48000:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration={:.6},volume={:.4}",
+                "[{i}:a:0]aresample=48000:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo{},apad,atrim=duration={:.6},volume={:.4}",
+                atempo(clip.speed),
                 clip.duration(),
                 clip.volume
             );
@@ -524,7 +553,12 @@ fn build_args(
                 }
                 args.extend(["-x265-params".into(), params]);
             } else if pass > 0 {
-                args.extend(["-pass".into(), pass.to_string(), "-passlogfile".into(), log]);
+                args.extend([
+                    "-pass:v".into(),
+                    pass.to_string(),
+                    "-passlogfile:v".into(),
+                    log,
+                ]);
             }
         }
         Encoder::AmfH264 | Encoder::AmfHevc => {
@@ -1059,6 +1093,67 @@ mod tests {
         let v = info.video.unwrap();
         assert_eq!((v.width, v.height), (320, 180));
         assert!(std::fs::metadata(&out_gif).unwrap().len() > 1000);
+
+        // Speed: the 3 s first cut at 0.5× lasts 6 s and the 5 s second cut
+        // at 2× lasts 2.5 s, so 8.5 s in total.
+        // FFmpeg 6 can deadlock on this graph (atempo feeding adelay); the
+        // app ships FFmpeg 7+, so only check speed there.
+        let version = Command::new("ffmpeg").arg("-version").output().unwrap();
+        let version = String::from_utf8_lossy(&version.stdout).to_string();
+        let old = ["version 4.", "version 5.", "version 6."]
+            .iter()
+            .any(|v| version.contains(v));
+        if old {
+            eprintln!("FFmpeg older than 7, skipping the speed export");
+            std::fs::remove_dir_all(dir).ok();
+            return;
+        }
+        let mut fast = job.clone();
+        fast.timeline.video.truncate(1);
+        fast.timeline.set_speed(
+            ClipRef {
+                kind: crate::model::TrackKind::Video,
+                track: 0,
+                clip: 0,
+            },
+            0.5,
+        );
+        fast.timeline.set_speed(
+            ClipRef {
+                kind: crate::model::TrackKind::Video,
+                track: 0,
+                clip: 1,
+            },
+            2.0,
+        );
+        assert!((fast.timeline.duration() - 8.5).abs() < 1e-6);
+        STAGE.store(5, Ordering::SeqCst);
+        let out_speed = dir.join("speed.mp4");
+        let plain = Settings {
+            two_pass: false,
+            ..settings.clone()
+        };
+        quiet(&fast, &plain, &out_speed).unwrap();
+        let info = probe::probe(&out_speed).unwrap();
+        assert!(
+            (info.duration_s - 8.5).abs() < 0.15,
+            "speed duration {}",
+            info.duration_s
+        );
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn atempo_chains_stay_in_range() {
+        assert_eq!(atempo(1.0), "");
+        assert_eq!(atempo(2.0), ",atempo=2.000000");
+        assert_eq!(atempo(4.0), ",atempo=2,atempo=2.000000");
+        assert_eq!(atempo(0.25), ",atempo=0.5,atempo=0.500000");
+        let product: f64 = atempo(3.0)
+            .split(",atempo=")
+            .skip(1)
+            .map(|f| f.parse::<f64>().unwrap())
+            .product();
+        assert!((product - 3.0).abs() < 1e-6);
     }
 }

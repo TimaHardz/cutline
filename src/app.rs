@@ -42,6 +42,7 @@ const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 pub struct CutlineApp {
     pub(crate) update: UpdateState,
     pub(crate) thumbs: crate::thumbs::Thumbnails,
+    pub(crate) proxies: crate::proxy::Proxies,
     /// Media bin selection (paths, in click order).
     pub(crate) bin_selected: Vec<PathBuf>,
     /// Rubber-band selection in the media bin: start point and what was selected before.
@@ -115,6 +116,7 @@ impl CutlineApp {
             edit_touched: Instant::now(),
             player: Player::new(cc.egui_ctx.clone()),
             thumbs: crate::thumbs::Thumbnails::new(cc.egui_ctx.clone()),
+            proxies: crate::proxy::Proxies::new(cc.egui_ctx.clone()),
             bin_selected: Vec::new(),
             bin_marquee: None,
             crop_mode: None,
@@ -411,6 +413,7 @@ impl CutlineApp {
         }
         Scene {
             timeline,
+            proxies: self.proxies.active(),
             canvas: self.canvas.map_or((1920, 1080), |c| c.size()),
             background: self.background,
         }
@@ -841,6 +844,7 @@ impl eframe::App for CutlineApp {
         let ctx = &ui.ctx().clone();
         self.poll_background();
         self.thumbs.poll(ctx);
+        self.proxies.poll();
         self.handle_drops(ctx);
         // A new press starts a new gesture: finish any pending edit first.
         if ctx.input(|i| i.pointer.any_pressed()) {

@@ -10,6 +10,7 @@ mod model;
 mod player;
 mod probe;
 mod project;
+mod proxy;
 mod theme;
 mod thumbs;
 mod timeline;

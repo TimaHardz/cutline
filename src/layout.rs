@@ -353,6 +353,7 @@ impl CutlineApp {
     pub(crate) fn media_bin(&mut self, ui: &mut egui::Ui) {
         for m in &self.media {
             self.thumbs.request(m);
+            self.proxies.request(m);
         }
         ui.horizontal(|ui| {
             section_title(ui, "Media");
@@ -565,6 +566,32 @@ impl CutlineApp {
             );
             p.rect_filled(badge, 4.0, Color32::from_black_alpha(170));
             p.galley(badge.min + vec2(4.0, 2.0), g, Color32::WHITE);
+        }
+        // Proxy state: a thin bar while it's being made, a badge when ready.
+        if let Some(f) = self.proxies.working.get(&m.path) {
+            let track = Rect::from_min_max(
+                pos2(thumb.left() + 8.0, thumb.bottom() - 6.0),
+                pos2(thumb.right() - 8.0, thumb.bottom() - 3.0),
+            );
+            p.rect_filled(track, 1.5, Color32::from_black_alpha(160));
+            let mut done = track;
+            done.set_right(track.left() + track.width() * f.max(0.02));
+            p.rect_filled(done, 1.5, theme::accent());
+            let g = p.layout_no_wrap(
+                format!("Proxy {:.0}%", f * 100.0),
+                FontId::proportional(10.0),
+                Color32::WHITE,
+            );
+            let badge =
+                Rect::from_min_size(thumb.left_top() + vec2(6.0, 6.0), g.size() + vec2(8.0, 4.0));
+            p.rect_filled(badge, 4.0, Color32::from_black_alpha(170));
+            p.galley(badge.min + vec2(4.0, 2.0), g, Color32::WHITE);
+        } else if self.proxies.is_ready(&m.path) && self.proxies.enabled {
+            let g = p.layout_no_wrap("PROXY".into(), FontId::proportional(9.0), Color32::BLACK);
+            let badge =
+                Rect::from_min_size(thumb.left_top() + vec2(6.0, 6.0), g.size() + vec2(8.0, 4.0));
+            p.rect_filled(badge, 4.0, theme::accent());
+            p.galley(badge.min + vec2(4.0, 2.0), g, Color32::BLACK);
         }
         let hovered = resp.hovered();
         let (width, color) = match (is_selected, hovered) {
@@ -1194,6 +1221,7 @@ impl CutlineApp {
         let locked = self.locked_track(r);
         let canvas = self.canvas.map_or((1920, 1080), |c| c.size());
         let mut detach = false;
+        let mut new_speed = None;
 
         ui.horizontal(|ui| {
             section_title(ui, "Clip");
@@ -1307,6 +1335,43 @@ impl CutlineApp {
                 ui.add_space(10.0);
             }
 
+            if !clip.media.is_image() {
+                sub_title(ui, "Speed");
+                let mut speed = clip.speed;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    for s in [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0] {
+                        let on = (speed - s).abs() < 1e-6;
+                        if ui
+                            .selectable_label(on, format!("{}×", crate::timeline::fmt_speed(s)))
+                            .clicked()
+                        {
+                            speed = s;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    field_label(ui, "Custom");
+                    ui.add(
+                        egui::DragValue::new(&mut speed)
+                            .range(crate::model::SPEED_RANGE)
+                            .speed(0.01)
+                            .max_decimals(2)
+                            .suffix("×"),
+                    );
+                });
+                ui.label(
+                    RichText::new("Sound keeps its normal pitch.")
+                        .size(11.0)
+                        .weak(),
+                );
+                if (speed - clip.speed).abs() > 1e-9 {
+                    new_speed = Some(speed);
+                }
+                ui.add_space(10.0);
+            }
+
             if clip.media.audio.is_some() {
                 sub_title(ui, "Audio");
                 let dur = clip.duration();
@@ -1358,6 +1423,9 @@ impl CutlineApp {
             if let Some(c) = self.timeline.get_mut(r) {
                 *c = clip.clone();
             }
+        }
+        if let Some(s) = new_speed {
+            self.timeline.set_speed(r, s);
         }
         if detach {
             self.detach_audio(r);
@@ -1485,6 +1553,34 @@ impl CutlineApp {
         if Some(canvas) != self.canvas {
             self.canvas = Some(canvas);
         }
+        ui.add_space(10.0);
+        sub_title(ui, "Preview");
+        ui.add(theme::toggle(&mut self.proxies.enabled, "Use proxies"))
+            .on_hover_text(
+                "Big recordings get a light 540p copy for smooth editing.\nExport always uses the originals.",
+            );
+        let working = self.proxies.working.len();
+        let note = if working > 0 {
+            format!(
+                "Making {working} prox{}…",
+                if working == 1 { "y" } else { "ies" }
+            )
+        } else {
+            format!(
+                "Proxy files: {:.1} GB",
+                self.proxies.disk_bytes() as f64 / 1e9
+            )
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(note).size(11.0).weak());
+            if working == 0
+                && theme::hold_button(ui, "Hold to delete", theme::danger())
+                    .on_hover_text("Delete all proxy files. They're made again the next time you open Cutline.")
+                    .changed()
+            {
+                self.proxies.delete_all();
+            }
+        });
         ui.add_space(10.0);
         let tracks = self.timeline.video.len() + self.timeline.audio.len();
         info_grid(

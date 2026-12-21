@@ -64,6 +64,8 @@ impl Clock {
 #[derive(Clone, PartialEq)]
 pub struct Scene {
     pub timeline: Timeline,
+    /// Original file -> lighter proxy to decode instead.
+    pub proxies: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
     pub canvas: (u32, u32),
     pub background: [u8; 3],
 }
@@ -72,6 +74,7 @@ impl Default for Scene {
     fn default() -> Self {
         Self {
             timeline: Timeline::default(),
+            proxies: Default::default(),
             canvas: (1920, 1080),
             background: [0, 0, 0],
         }
@@ -195,6 +198,8 @@ pub fn preview_size(canvas: (u32, u32)) -> (u32, u32) {
 
 struct Layer {
     reader: VideoReader,
+    /// The file actually being decoded (the original or its proxy).
+    opened: std::path::PathBuf,
     /// Last scaled frame: (frame time, width, height, image).
     cached: Option<(f64, u32, u32, RgbaFrame)>,
 }
@@ -249,12 +254,17 @@ fn video_thread(
         let mut ready = Vec::with_capacity(active.len());
         for clip in &active {
             let Some(v) = &clip.media.video else { continue };
+            let path = scene.proxies.get(clip.path()).unwrap_or(clip.path());
+            if layers.get(&clip.id).is_some_and(|l| l.opened != *path) {
+                layers.remove(&clip.id); // a proxy just became ready (or was switched off)
+            }
             let layer = match layers.entry(clip.id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    match VideoReader::open(clip.path(), PREVIEW_MAX, clip.media.is_image()) {
+                    match VideoReader::open(path, PREVIEW_MAX, clip.media.is_image()) {
                         Ok(reader) => e.insert(Layer {
                             reader,
+                            opened: path.clone(),
                             cached: None,
                         }),
                         Err(_) => continue,
@@ -383,9 +393,80 @@ struct Source {
     /// Decoded stereo samples starting at source time `next`.
     buf: VecDeque<f32>,
     next: f64,
+    stretch: Stretch,
 }
 
+/// State for changing speed without changing pitch: overlap-add of Hann
+/// windowed grains read at `speed` times the rate they're written.
+struct Stretch {
+    out: VecDeque<f32>,
+    acc: Vec<f32>,
+    src: VecDeque<f32>,
+    /// Source time of `src[0]`.
+    src_t: f64,
+    /// Source time of the next grain.
+    grain_t: f64,
+    /// Where the next call is expected to start, to detect seeks.
+    next: f64,
+}
+
+impl Default for Stretch {
+    fn default() -> Self {
+        Self {
+            out: VecDeque::new(),
+            acc: Vec::new(),
+            src: VecDeque::new(),
+            src_t: 0.0,
+            grain_t: 0.0,
+            next: f64::NAN,
+        }
+    }
+}
+
+/// Grain length and output hop, in frames (about 21 ms and 10.7 ms at 48 kHz).
+const GRAIN: usize = 1024;
+const HOP: usize = GRAIN / 2;
+
 impl Source {
+    /// Like `take`, but plays the source `speed` times faster at the same pitch.
+    fn take_stretched(&mut self, src_t: f64, frames: usize, rate: u32, speed: f64) -> Vec<f32> {
+        let r = rate as f64;
+        if self.stretch.next.is_nan() || (src_t - self.stretch.next).abs() > 0.05 {
+            self.stretch = Stretch {
+                acc: vec![0.0; GRAIN * 2],
+                src_t,
+                grain_t: src_t,
+                ..Default::default()
+            };
+        }
+        while self.stretch.out.len() < frames * 2 {
+            let st = &mut self.stretch;
+            // Drop source audio before this grain.
+            let mut off = ((st.grain_t - st.src_t) * r).round().max(0.0) as usize;
+            let drop = off.min(st.src.len() / 2);
+            st.src.drain(..drop * 2);
+            st.src_t += drop as f64 / r;
+            off -= drop;
+            // Read ahead enough for the grain.
+            while self.stretch.src.len() / 2 < off + GRAIN {
+                let t = self.stretch.src_t + (self.stretch.src.len() / 2) as f64 / r;
+                let more = self.take(t, 4096, rate);
+                self.stretch.src.extend(more);
+            }
+            let st = &mut self.stretch;
+            for i in 0..GRAIN {
+                let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / GRAIN as f32).cos();
+                st.acc[2 * i] += w * st.src[2 * (off + i)];
+                st.acc[2 * i + 1] += w * st.src[2 * (off + i) + 1];
+            }
+            st.out.extend(st.acc.drain(..HOP * 2));
+            st.acc.extend(std::iter::repeat_n(0.0, HOP * 2));
+            st.grain_t += HOP as f64 * speed / r;
+        }
+        self.stretch.next = src_t + frames as f64 * speed / r;
+        self.stretch.out.drain(..frames * 2).collect()
+    }
+
     /// Takes `frames` stereo frames starting at source time `src_t`.
     fn take(&mut self, src_t: f64, frames: usize, rate: u32) -> Vec<f32> {
         if self.next.is_nan() || (src_t - self.next).abs() > 0.03 {
@@ -502,12 +583,17 @@ fn mix_block(
                         reader,
                         buf: VecDeque::new(),
                         next: f64::NAN,
+                        stretch: Stretch::default(),
                     }),
                     Err(_) => continue,
                 }
             }
         };
-        let samples = src.take(src_t, last - first, rate);
+        let samples = if (clip.speed - 1.0).abs() < 1e-6 {
+            src.take(src_t, last - first, rate)
+        } else {
+            src.take_stretched(src_t, last - first, rate, clip.speed)
+        };
         let g0 = clip.gain_at(t0 + first as f64 / rate as f64);
         let g1 = clip.gain_at(t0 + last as f64 / rate as f64);
         let n = (last - first).max(1) as f32;

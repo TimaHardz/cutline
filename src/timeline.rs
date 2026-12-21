@@ -262,12 +262,25 @@ impl TimelineView {
         let pointer = resp.hover_pos();
         let mut hover_edge: Option<(u64, Edge)> = None;
         let mut hover_clip: Option<(u64, TrackKind)> = None;
-        let moving = match self.drag {
+        // Dragging one clip of a multi-selection moves the whole selection.
+        let moving: Vec<u64> = match self.drag {
             Some(Drag::Move {
                 id, moved: true, ..
-            }) => Some(id),
-            _ => None,
+            }) if self.is_selected(id) => self
+                .all_selected()
+                .into_iter()
+                .filter(|&m| {
+                    timeline
+                        .find(m)
+                        .is_some_and(|r| !timeline.tracks(r.kind)[r.track].locked)
+                })
+                .collect(),
+            Some(Drag::Move {
+                id, moved: true, ..
+            }) => vec![id],
+            _ => vec![],
         };
+        let group_move = moving.len() > 1;
         for row in &rows {
             let track = &timeline.tracks(row.kind)[row.track];
             let lane = row.rect.shrink2(Vec2::new(0.0, 2.0));
@@ -277,7 +290,7 @@ impl TimelineView {
                 if r.right() < area.left() || r.left() > area.right() {
                     continue;
                 }
-                let dim = moving == Some(clip.id);
+                let dim = moving.contains(&clip.id);
                 self.paint_clip(
                     &painter.with_clip_rect(area),
                     r,
@@ -383,14 +396,13 @@ impl TimelineView {
                             let mut delta = ((p.x - *start_x) / zoom) as f64;
                             // Snap the moving edge to other edges and the playhead.
                             let c = timeline.get(r).unwrap();
-                            let edge_t = match edge {
-                                Edge::Left => c.start + (*orig + delta - c.src_in),
-                                Edge::Right => c.start + (*orig + delta - c.src_in),
-                            };
+                            // Pointer movement is timeline time; trims are in source time.
+                            delta *= c.speed;
+                            let edge_t = c.start + (*orig + delta - c.src_in) / c.speed;
                             if let Some(s) =
                                 snap(edge_t, &timeline.edges(Some(*id)), playhead, zoom)
                             {
-                                delta += s - edge_t;
+                                delta += (s - edge_t) * c.speed;
                             }
                             match edge {
                                 Edge::Left => timeline.trim_start(r, *orig + delta, min_len),
@@ -418,7 +430,18 @@ impl TimelineView {
                             if let Some(c) = timeline.find(*id).and_then(|r| timeline.get(r)) {
                                 let len = c.duration();
                                 let mut start = (t_of(p.x) - *grab).max(0.0);
-                                let edges = timeline.edges(Some(*id));
+                                let edges: Vec<f64> = if group_move {
+                                    let mut e = vec![0.0];
+                                    for c in
+                                        timeline.all_clips().filter(|c| !moving.contains(&c.id))
+                                    {
+                                        e.push(c.start);
+                                        e.push(c.end());
+                                    }
+                                    e
+                                } else {
+                                    timeline.edges(Some(*id))
+                                };
                                 if let Some(s) = snap(start, &edges, playhead, zoom) {
                                     start = s;
                                 } else if let Some(s) = snap(start + len, &edges, playhead, zoom) {
@@ -444,14 +467,38 @@ impl TimelineView {
         }) = self.drag
         {
             if let Some(c) = timeline.find(id).and_then(|r| timeline.get(r)) {
-                self.paint_ghost(
-                    &painter.with_clip_rect(area),
-                    &rows,
-                    kind,
-                    track,
-                    x_of(start),
-                    x_of(start + c.duration()),
-                );
+                if group_move {
+                    // The whole selection, shifted in time on its own tracks.
+                    let delta = start - c.start;
+                    let earliest = moving
+                        .iter()
+                        .filter_map(|&m| timeline.find(m).and_then(|r| timeline.get(r)))
+                        .map(|c| c.start)
+                        .fold(f64::MAX, f64::min);
+                    let delta = delta.max(-earliest);
+                    for &m in &moving {
+                        if let Some(r) = timeline.find(m) {
+                            let g = timeline.get(r).unwrap();
+                            self.paint_ghost(
+                                &painter.with_clip_rect(area),
+                                &rows,
+                                r.kind,
+                                r.track,
+                                x_of(g.start + delta),
+                                x_of(g.start + delta + g.duration()),
+                            );
+                        }
+                    }
+                } else {
+                    self.paint_ghost(
+                        &painter.with_clip_rect(area),
+                        &rows,
+                        kind,
+                        track,
+                        x_of(start),
+                        x_of(start + c.duration()),
+                    );
+                }
             }
         }
 
@@ -503,7 +550,13 @@ impl TimelineView {
                 ..
             }) = self.drag
             {
-                if let Some(r) = timeline.find(id) {
+                if group_move {
+                    if let Some(c) = timeline.find(id).and_then(|r| timeline.get(r)) {
+                        let delta = start - c.start;
+                        history.record(timeline);
+                        timeline.move_group(&moving, delta);
+                    }
+                } else if let Some(r) = timeline.find(id) {
                     history.record(timeline);
                     timeline.move_clip(r, track, start);
                 }
@@ -817,7 +870,7 @@ impl TimelineView {
                 let mut x = r.left();
                 while x < r.right() && x < painter.clip_rect().right() {
                     if x + tile_w >= painter.clip_rect().left() {
-                        let t = clip.src_in + ((x - r.left()) / self.zoom) as f64;
+                        let t = clip.src_in + ((x - r.left()) / self.zoom) as f64 * clip.speed;
                         if let Some(tex) = strip.at(t.min(clip.src_out)) {
                             let tile = Rect::from_min_size(
                                 Pos2::new(x, r.top()),
@@ -863,8 +916,13 @@ impl TimelineView {
             } else {
                 ""
             };
+            let speed = if (clip.speed - 1.0).abs() > 1e-6 {
+                format!("  ·  {}×", fmt_speed(clip.speed))
+            } else {
+                String::new()
+            };
             let label = format!(
-                "{muted}{}  ·  {}",
+                "{muted}{}  ·  {}{speed}",
                 clip.media.file_name(),
                 crate::probe::format_duration(clip.duration())
             );
@@ -909,8 +967,8 @@ impl TimelineView {
         let x1 = r.right().min(painter.clip_rect().right());
         let mut x = x0;
         while x < x1 {
-            let t0 = clip.src_in + ((x - r.left()) / self.zoom) as f64;
-            let t1 = clip.src_in + ((x + 2.0 - r.left()) / self.zoom) as f64;
+            let t0 = clip.src_in + ((x - r.left()) / self.zoom) as f64 * clip.speed;
+            let t1 = clip.src_in + ((x + 2.0 - r.left()) / self.zoom) as f64 * clip.speed;
             let i0 = (t0 * PEAKS_PER_SECOND) as usize;
             let i1 = ((t1 * PEAKS_PER_SECOND) as usize)
                 .max(i0 + 1)
@@ -1014,6 +1072,12 @@ fn ruler_label(t: f64, step: f64) -> String {
     } else {
         format!("{m}:{:02}", s.round() as u64)
     }
+}
+
+/// "2", "0.5", "1.25": a speed without trailing zeros.
+pub fn fmt_speed(s: f64) -> String {
+    let t = format!("{s:.2}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// Height the timeline needs to show every track.
