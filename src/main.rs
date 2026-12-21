@@ -4,6 +4,7 @@
 mod app;
 mod decode;
 mod export;
+mod export_dialog;
 mod layout;
 mod model;
 mod player;
@@ -28,7 +29,7 @@ fn main() -> eframe::Result<()> {
     let open: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Cutline")
+            .with_title(format!("Cutline v{}", env!("CARGO_PKG_VERSION")))
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([800.0, 500.0])
             .with_drag_and_drop(true)

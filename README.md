@@ -1,51 +1,93 @@
 # Cutline
 
-A fast desktop video editor for Windows, written in Rust with egui and FFmpeg.
+A fast, free video editor for Windows. Cut your clips, stack layers, crop, mix audio and export
+to MP4 or GIF at exactly the file size you need.
 
 ## Install
 
-1. Download the latest `Cutline-…-windows-x64.zip` from [Releases](../../releases/latest).
-2. Unzip it anywhere and run `Cutline.exe`.
+1. Open the [latest release](../../releases/latest) and download
+   `Cutline-…-windows-x64.zip`.
+2. Unzip it into any folder, for example `Documents\Cutline`.
+3. Run `Cutline.exe`.
 
-The app checks for new versions on startup and updates itself automatically.
+That's all. Nothing else needs to be installed, and everything Cutline needs is in that folder.
+Windows may say "Windows protected your PC" the first time. Click **More info**, then
+**Run anyway**.
 
-## Status
+**Updates are automatic.** When a new version is out, Cutline downloads it when you open it,
+shows a progress bar with the time left, and restarts into the new version. Your projects and
+videos are never touched.
 
-v0.4: layers. Overlay video tracks (picture-in-picture) and extra audio tracks, drag media
-from the bin onto any track, track hide/mute/lock. Move, resize, crop, flip and fade clips in
-the inspector, or drag them and scroll to resize in the preview. Canvas presets (16:9, 9:16,
-1:1, 4:5, 4:3, 21:9) with a background colour. Audio waveforms, volume, fades and detach
-audio. Projects save as `.cutline` files, missing media can be relinked from a folder, and
-unsaved work is autosaved every 30 s and offered back after a crash.
+## What it can do
 
-v0.3: new layout with thumbnails, filmstrip timeline, inspector and app icon.
+**Editing**
+- Import videos, audio and images by dropping them on the window or with the Import tile.
+  Long, high-bitrate recordings (like 2-hour OBS 1440p60 files) open quickly.
+- Timeline with a main track, overlay video tracks (picture-in-picture) and audio tracks.
+  Drag files from the media bin onto any track.
+- Split, trim by dragging clip edges, move clips between tracks, detach audio, delete.
+  Edges snap to other clips and the playhead.
+- Select several files or clips by dragging a box around them, or with Ctrl/Shift-click.
+- Hide, mute or lock each track.
+- Unlimited undo and redo.
 
-v0.2: timeline with split, trim and delete; real-time preview with audio; undo/redo;
-MP4 export (x264 or AMD GPU) with a live file size estimate and target-size mode.
+**Clips and canvas**
+- Move, resize, flip and fade clips in the side panel, or drag them in the preview and scroll
+  over them to resize.
+- Crop from a clip's right-click menu, with handles right on the preview.
+- Volume, fade in and fade out per clip, with waveforms on the timeline.
+- Canvas shapes: source, 16:9, 9:16 (Shorts/TikTok), 1:1, 4:5, 4:3 and 21:9, plus a background
+  colour.
+- Resize any area (media, preview, clip settings, timeline) by dragging the gaps between them.
+  The layout is remembered.
 
-Shortcuts: Space or K play/pause, L play, J back 5 s, S split, Delete remove clip,
-Ctrl+D detach audio, ←/→ one frame (Shift: 1 s), Home/End, Ctrl+Z / Ctrl+Y,
-Ctrl+S save, Ctrl+Shift+S save as, Ctrl+O open, Ctrl+E export.
-Ctrl+mouse wheel zooms the timeline. Drag a clip's edge to trim it.
+**Projects**
+- Save and open projects (`.cutline` files).
+- If you move your videos, "Locate folder…" finds them again by name.
+- Your work is autosaved every 30 seconds. If Cutline or your PC crashes, it offers to restore
+  it the next time you open it.
 
-Next: full export options (GIF, presets, queue, sample-based size estimates).
+**Export**
+- MP4 with H.264 or H.265, on the CPU or on an AMD GPU (much faster). Fast, Balanced or Best.
+- Three ways to choose the size:
+  - **Quality**: keeps it looking like the source. The size is estimated by encoding a few
+    short samples of your actual video.
+  - **Bitrate**: you pick the Mbps.
+  - **Target size**: for example exactly 10 MB for Discord. The estimate is usually within 2–3%.
+- GIF export with a proper colour palette.
+- Presets: Discord 10 MB, Discord Nitro 500 MB, YouTube, Shorts/TikTok, a small H.265 archive
+  and GIF. You can also save your own.
+- Export the whole project, the part between the in and out marks, or only the selected clips.
 
-## Building
+## Keyboard shortcuts
 
-Needs Rust (stable), FFmpeg 6–9.1 development files and libclang.
+| Keys | Action |
+| --- | --- |
+| Space or K | Play / pause |
+| L | Play |
+| J | Back 5 seconds |
+| ← / → | One frame back / forward (hold Shift for 1 second) |
+| Home / End | Go to start / end |
+| S | Split at the playhead |
+| Delete | Delete selected clips |
+| Ctrl+D | Detach audio |
+| I / O | Mark in / out (Alt+X clears them) |
+| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+S / Ctrl+Shift+S | Save / save as |
+| Ctrl+O | Open project |
+| Ctrl+E | Export |
+| Ctrl+mouse wheel | Zoom the timeline |
+| Enter or Esc | Finish cropping |
 
-- **Windows:** download a `win64-gpl-shared` build from
-  [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases), set `FFMPEG_DIR` to
-  the unzipped folder, add its `bin` to `PATH`, then `cargo run --release`.
-- **Linux:** install `libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
-  libswresample-dev libavfilter-dev libavdevice-dev clang pkg-config`, then `cargo run`.
+## Coming next
 
-## Releasing
+Clip speed, text, transitions, colour adjustments, smoother editing of very long 1440p
+recordings, and custom shortcuts.
 
-Bump `version` in `Cargo.toml` and push to `main`. Then publish a GitHub Release with a
-matching tag (for example `v0.2.0`, target `main`). GitHub Actions builds the exe and attaches
-the zip to the release; installed copies update from it.
+## Problems or ideas
+
+Open an [issue](../../issues) and describe what happened. A screenshot helps.
 
 ## License
 
-GPL-3.0-or-later. Release builds bundle FFmpeg with GPL encoders (x264, x265).
+Cutline is free software under the GNU GPL v3. It uses FFmpeg.

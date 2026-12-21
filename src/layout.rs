@@ -16,6 +16,32 @@ use crate::theme;
 
 pub const GAP: f32 = 8.0;
 
+/// Small pills in the gaps between panels, showing they can be dragged.
+pub fn paint_grips(ctx: &egui::Context, timeline: Rect, bin: Rect, inspector: Rect) {
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::unique("panel_grips"),
+    ));
+    let pointer = ctx.pointer_hover_pos();
+    let near = |r: Rect| pointer.is_some_and(|p| r.expand(6.0).contains(p));
+    let color = |r: Rect| {
+        if near(r) {
+            theme::main_light()
+        } else {
+            theme::bg(1)
+        }
+    };
+    // Horizontal pill above the timeline, centred on the preview column.
+    let mid_x = (bin.right() + inspector.left()) / 2.0;
+    let top = Rect::from_center_size(pos2(mid_x, timeline.top() - GAP / 2.0), vec2(36.0, 4.0));
+    painter.rect_filled(top, 2.0, color(top));
+    let y = (bin.top() + timeline.top()) / 2.0;
+    for x in [bin.right() + GAP / 2.0, inspector.left() - GAP / 2.0] {
+        let r = Rect::from_center_size(pos2(x, y), vec2(4.0, 36.0));
+        painter.rect_filled(r, 2.0, color(r));
+    }
+}
+
 /// A rounded panel card.
 pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
@@ -243,29 +269,7 @@ fn round_button(
 impl CutlineApp {
     pub(crate) fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
-            // Logo mark.
-            let logo = self.logo.get_or_insert_with(|| {
-                let icon = eframe::icon_data::from_png_bytes(crate::LOGO_PNG).unwrap_or_default();
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [icon.width as usize, icon.height as usize],
-                    &icon.rgba,
-                );
-                ui.ctx()
-                    .load_texture("logo", image, egui::TextureOptions::LINEAR)
-            });
-            ui.add(egui::Image::new((logo.id(), vec2(32.0, 32.0))));
-            ui.label(
-                RichText::new("Cutline")
-                    .size(17.0)
-                    .strong()
-                    .color(Color32::WHITE),
-            );
-            ui.label(
-                RichText::new(format!("v{}", crate::updater::CURRENT_VERSION))
-                    .size(11.0)
-                    .weak(),
-            );
-            ui.add_space(10.0);
+            ui.add_space(2.0);
             #[derive(Clone, Copy)]
             enum Pick {
                 New,
@@ -307,18 +311,6 @@ impl CutlineApp {
                 {
                     self.export.open = true;
                 }
-                ui.add_space(4.0);
-                let mut choice = None;
-                theme::menu_button(ui, "＋ Import ▾", |ui| {
-                    if ui.button("Files…").clicked() {
-                        choice = Some(false);
-                    }
-                    if ui.button("Whole folder…").clicked() {
-                        choice = Some(true);
-                    }
-                    choice.is_some()
-                });
-                self.run_import_choice(choice, ui.ctx());
 
                 // Project title in the middle of the remaining space.
                 ui.with_layout(
@@ -1165,6 +1157,7 @@ impl CutlineApp {
                     ("J  L", "Back 5 s / play"),
                     ("Ctrl Z / Y", "Undo / redo"),
                     ("Ctrl S / O", "Save / open project"),
+                    ("I  O", "Mark in / out"),
                     ("Ctrl E", "Export"),
                     ("Ctrl wheel", "Zoom timeline"),
                 ] {

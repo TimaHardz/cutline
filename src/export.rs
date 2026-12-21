@@ -1,4 +1,5 @@
-//! MP4 export through the bundled FFmpeg CLI, plus the file size formula.
+//! Export through the bundled FFmpeg CLI (MP4 or GIF), the file size formula
+//! and sample-based size estimates.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -7,15 +8,34 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::{Clip, Timeline};
 
 /// MP4 container overhead, measured at about 0.5–1%.
 pub const MP4_OVERHEAD: f64 = 0.008;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Format {
+    Mp4,
+    Gif,
+}
+
+impl Format {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Format::Mp4 => "mp4",
+            Format::Gif => "gif",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoder {
     /// libx264 on the CPU: best quality per bit, supports 2-pass.
     X264,
+    /// libx265 on the CPU: smaller files, slow.
+    X265,
     /// AMD AMF H.264 on the GPU: much faster.
     AmfH264,
     /// AMD AMF HEVC on the GPU: smaller files at the same quality.
@@ -23,26 +43,107 @@ pub enum Encoder {
 }
 
 impl Encoder {
-    pub const ALL: [Encoder; 3] = [Encoder::X264, Encoder::AmfH264, Encoder::AmfHevc];
+    pub const ALL: [Encoder; 4] = [
+        Encoder::X264,
+        Encoder::X265,
+        Encoder::AmfH264,
+        Encoder::AmfHevc,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Encoder::X264 => "H.264 (CPU, best quality)",
-            Encoder::AmfH264 => "H.264 (AMD GPU, fastest)",
-            Encoder::AmfHevc => "H.265/HEVC (AMD GPU)",
+            Encoder::X264 => "H.264 · CPU (most compatible)",
+            Encoder::X265 => "H.265 · CPU (smallest, slow)",
+            Encoder::AmfH264 => "H.264 · AMD GPU (fastest)",
+            Encoder::AmfHevc => "H.265 · AMD GPU (fast, small)",
         }
     }
 
     fn ffmpeg_name(self) -> &'static str {
         match self {
             Encoder::X264 => "libx264",
+            Encoder::X265 => "libx265",
             Encoder::AmfH264 => "h264_amf",
             Encoder::AmfHevc => "hevc_amf",
         }
     }
 
+    pub fn is_hevc(self) -> bool {
+        matches!(self, Encoder::X265 | Encoder::AmfHevc)
+    }
+
     pub fn supports_two_pass(self) -> bool {
-        self == Encoder::X264
+        matches!(self, Encoder::X264 | Encoder::X265)
+    }
+}
+
+/// Encoder effort: faster encodes or better quality per megabyte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Speed {
+    Fast,
+    Balanced,
+    Best,
+}
+
+impl Speed {
+    pub const ALL: [Speed; 3] = [Speed::Fast, Speed::Balanced, Speed::Best];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Speed::Fast => "Fast",
+            Speed::Balanced => "Balanced",
+            Speed::Best => "Best",
+        }
+    }
+
+    fn x26x_preset(self) -> &'static str {
+        match self {
+            Speed::Fast => "veryfast",
+            Speed::Balanced => "medium",
+            Speed::Best => "slow",
+        }
+    }
+
+    fn amf_quality(self) -> &'static str {
+        match self {
+            Speed::Fast => "speed",
+            Speed::Balanced => "balanced",
+            Speed::Best => "quality",
+        }
+    }
+}
+
+/// Constant-quality levels (file size follows the content).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Quality {
+    High,
+    Good,
+    Small,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 3] = [Quality::High, Quality::Good, Quality::Small];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::High => "High (looks like the source)",
+            Quality::Good => "Good",
+            Quality::Small => "Small file",
+        }
+    }
+
+    /// CRF for x264/x265, QP for AMF.
+    fn level(self, encoder: Encoder) -> u8 {
+        let base = match self {
+            Quality::High => 18,
+            Quality::Good => 23,
+            Quality::Small => 28,
+        };
+        match encoder {
+            Encoder::X265 => base + 3, // x265's scale sits a few steps lower
+            Encoder::X264 => base,
+            Encoder::AmfH264 | Encoder::AmfHevc => base + 2,
+        }
     }
 }
 
@@ -50,14 +151,17 @@ impl Encoder {
 pub enum SizeMode {
     Bitrate { video_kbps: u32 },
     TargetMb(f64),
+    Quality(Quality),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    /// Output height; width follows the canvas aspect.
+    pub format: Format,
+    /// Output resolution, on the short side.
     pub height: u32,
     pub fps: f64,
     pub encoder: Encoder,
+    pub speed: Speed,
     pub size: SizeMode,
     pub two_pass: bool,
     pub audio_kbps: u32,
@@ -100,10 +204,30 @@ pub fn kbps_for_target(target_mb: f64, audio_kbps: f64, duration_s: f64) -> Opti
 }
 
 impl Settings {
+    /// Video bitrate for bitrate and target-size modes; None for constant
+    /// quality and GIF, and when a target is too small for the length.
     pub fn video_kbps(&self, duration_s: f64) -> Option<f64> {
+        if self.format == Format::Gif {
+            return None;
+        }
         match self.size {
             SizeMode::Bitrate { video_kbps } => Some(video_kbps as f64),
             SizeMode::TargetMb(mb) => kbps_for_target(mb, self.audio_kbps as f64, duration_s),
+            SizeMode::Quality(_) => None,
+        }
+    }
+
+    /// True when the size follows from the bitrate; otherwise it has to be
+    /// estimated by encoding samples.
+    pub fn size_is_predictable(&self) -> bool {
+        self.format == Format::Mp4 && !matches!(self.size, SizeMode::Quality(_))
+    }
+
+    fn passes(&self) -> &'static [u8] {
+        if self.size_is_predictable() && self.two_pass && self.encoder.supports_two_pass() {
+            &[1, 2]
+        } else {
+            &[0]
         }
     }
 }
@@ -225,7 +349,7 @@ fn build_args(
         .flat_map(|t| &t.clips)
         .filter(|c| c.media.video.is_some())
         .collect();
-    let audible: Vec<&Clip> = if pass == 1 {
+    let audible: Vec<&Clip> = if pass == 1 || s.format == Format::Gif {
         vec![]
     } else {
         timeline.audible_clips().collect()
@@ -296,6 +420,32 @@ fn build_args(
         );
     }
     let last = video.len();
+    if s.format == Format::Gif {
+        // One palette for the whole clip, built from the frames that change.
+        graph += &format!(
+            "[base{last}]scale={ow}:{oh}:flags=lanczos,setsar=1,fps={fps},split[g0][g1];\
+             [g0]palettegen=stats_mode=diff[pal];\
+             [g1][pal]paletteuse=dither=sierra2_4a:diff_mode=rectangle[vout]"
+        );
+        args.extend([
+            "-filter_complex".into(),
+            graph,
+            "-map".into(),
+            "[vout]".into(),
+        ]);
+        args.extend([
+            "-loop".into(),
+            "0".into(),
+            "-t".into(),
+            format!("{duration:.6}"),
+        ]);
+        args.extend([
+            "-f".into(),
+            "gif".into(),
+            output.to_string_lossy().into_owned(),
+        ]);
+        return args;
+    }
     graph += &format!(
         "[base{last}]scale={ow}:{oh}:flags=bicubic,setsar=1,fps={fps},format=yuv420p[vout]"
     );
@@ -343,41 +493,59 @@ fn build_args(
 
     let k = format!("{video_kbps}k");
     let buf = format!("{}k", video_kbps * 2);
+    let rate = |args: &mut Vec<String>| {
+        args.extend([
+            "-b:v".into(),
+            k.clone(),
+            "-maxrate".into(),
+            k.clone(),
+            "-bufsize".into(),
+            buf.clone(),
+        ]);
+    };
     args.extend(["-c:v".into(), s.encoder.ffmpeg_name().into()]);
     match s.encoder {
-        Encoder::X264 => {
-            args.extend(["-preset", "medium"].map(String::from));
-            args.extend([
-                "-b:v".into(),
-                k.clone(),
-                "-maxrate".into(),
-                k,
-                "-bufsize".into(),
-                buf,
-            ]);
-            if pass > 0 {
-                args.extend([
-                    "-pass".into(),
-                    pass.to_string(),
-                    "-passlogfile".into(),
-                    passlog.to_string_lossy().into_owned(),
-                ]);
+        Encoder::X264 | Encoder::X265 => {
+            args.extend(["-preset".into(), s.speed.x26x_preset().into()]);
+            match s.size {
+                SizeMode::Quality(q) => {
+                    args.extend(["-crf".into(), q.level(s.encoder).to_string()]);
+                }
+                _ => rate(&mut args),
+            }
+            let log = passlog.to_string_lossy().into_owned();
+            if s.encoder == Encoder::X265 {
+                let mut params = "log-level=error".to_string();
+                if pass > 0 {
+                    params += &format!(
+                        ":pass={pass}:stats={}",
+                        log.replace('\\', "/").replace(':', "\\:")
+                    );
+                }
+                args.extend(["-x265-params".into(), params]);
+            } else if pass > 0 {
+                args.extend(["-pass".into(), pass.to_string(), "-passlogfile".into(), log]);
             }
         }
         Encoder::AmfH264 | Encoder::AmfHevc => {
-            // Constant bitrate keeps the size prediction accurate.
-            args.extend(["-rc", "cbr", "-quality", "balanced"].map(String::from));
-            args.extend([
-                "-b:v".into(),
-                k.clone(),
-                "-maxrate".into(),
-                k,
-                "-bufsize".into(),
-                buf,
-            ]);
+            args.extend(["-quality".into(), s.speed.amf_quality().into()]);
+            match s.size {
+                SizeMode::Quality(q) => {
+                    let qp = q.level(s.encoder).to_string();
+                    args.extend(["-rc".into(), "cqp".into()]);
+                    for flag in ["-qp_i", "-qp_p", "-qp_b"] {
+                        args.extend([flag.into(), qp.clone()]);
+                    }
+                }
+                // Constant bitrate keeps the size prediction accurate.
+                _ => {
+                    args.extend(["-rc".into(), "cbr".into()]);
+                    rate(&mut args);
+                }
+            }
         }
     }
-    if s.encoder == Encoder::AmfHevc {
+    if s.encoder.is_hevc() {
         args.extend(["-tag:v", "hvc1"].map(String::from)); // plays in QuickTime/iOS too
     }
     args.extend(["-pix_fmt", "yuv420p", "-t"].map(String::from));
@@ -446,6 +614,71 @@ pub fn start(
     handle
 }
 
+/// Estimates the output size by encoding a few short samples spread over the
+/// video with the real settings, and scaling their size up to the full length.
+pub fn estimate_by_samples(job: &Job, s: &Settings, cancel: &AtomicBool) -> Result<f64, String> {
+    const SAMPLE: f64 = 2.0;
+    let duration = job.timeline.duration();
+    if duration <= 0.0 {
+        return Err("nothing to export".into());
+    }
+    let (starts, len): (Vec<f64>, f64) = if duration <= SAMPLE * 4.0 {
+        (vec![0.0], duration)
+    } else {
+        (
+            [0.15, 0.5, 0.85]
+                .iter()
+                .map(|f| (duration * f - SAMPLE / 2.0).clamp(0.0, duration - SAMPLE))
+                .collect(),
+            SAMPLE,
+        )
+    };
+    let mut one_pass = s.clone();
+    one_pass.two_pass = false;
+    let (mut bytes, mut seconds) = (0.0, 0.0);
+    for (i, t) in starts.into_iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        let sample = Job {
+            timeline: job.timeline.slice(t, t + len),
+            ..job.clone()
+        };
+        let d = sample.timeline.duration();
+        if d <= 0.0 {
+            continue;
+        }
+        let out = std::env::temp_dir().join(format!(
+            "cutline-sample-{}-{}-{i}.{}",
+            std::process::id(),
+            PASSLOG_SEQ.fetch_add(1, Ordering::Relaxed),
+            s.format.extension()
+        ));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let slot = Mutex::new(None);
+        let r = run(
+            &sample,
+            &one_pass,
+            &out,
+            &tx,
+            &egui::Context::default(),
+            cancel,
+            &slot,
+        );
+        let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_file(&out);
+        r?;
+        bytes += size as f64;
+        seconds += d;
+    }
+    if seconds <= 0.0 {
+        return Err("no samples".into());
+    }
+    Ok(bytes / seconds * duration)
+}
+
+static PASSLOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     job: &Job,
@@ -460,16 +693,21 @@ fn run(
         return Err("The timeline is empty.".into());
     }
     let duration = job.timeline.duration();
-    let video_kbps = s
-        .video_kbps(duration)
-        .ok_or("Target size is too small for this length. Raise it or lower the audio bitrate.")?
-        .round() as u32;
-    let passlog = std::env::temp_dir().join(format!("cutline-2pass-{}", std::process::id()));
-    let passes: &[u8] = if s.two_pass && s.encoder.supports_two_pass() {
-        &[1, 2]
+    let video_kbps = if s.size_is_predictable() {
+        s.video_kbps(duration)
+            .ok_or(
+                "Target size is too small for this length. Raise it or lower the audio bitrate.",
+            )?
+            .round() as u32
     } else {
-        &[0]
+        0
     };
+    let passlog = std::env::temp_dir().join(format!(
+        "cutline-2pass-{}-{}",
+        std::process::id(),
+        PASSLOG_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let passes = s.passes();
 
     for (n, &pass) in passes.iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
@@ -526,7 +764,14 @@ fn run(
             }
         }
     }
-    for ext in ["-0.log", "-0.log.mbtree"] {
+    for ext in [
+        "-0.log",
+        "-0.log.mbtree",
+        "",
+        ".cutree",
+        ".temp",
+        ".cutree.temp",
+    ] {
         let _ = std::fs::remove_file(format!("{}{ext}", passlog.display()));
     }
     Ok(())
@@ -626,9 +871,11 @@ mod tests {
         };
 
         let settings = Settings {
+            format: Format::Mp4,
             height: 360,
             fps: 30.0,
             encoder: Encoder::X264,
+            speed: Speed::Balanced,
             size: SizeMode::Bitrate { video_kbps: 1500 },
             two_pass: true,
             audio_kbps: 128,
@@ -665,6 +912,54 @@ mod tests {
         );
         // Very short test clips overshoot more than real footage; keep this loose.
         assert!(err < 0.10, "size off by {:.1}%", err * 100.0);
+
+        // Constant quality with x265 (2-pass is ignored), then a GIF of the
+        // first 3 s; both checked against the sample-based estimate.
+        let quiet = |job: &Job, s: &Settings, out: &Path| {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            run(
+                job,
+                s,
+                out,
+                &tx,
+                &egui::Context::default(),
+                &AtomicBool::new(false),
+                &Mutex::new(None),
+            )
+        };
+        let hevc = Settings {
+            encoder: Encoder::X265,
+            size: SizeMode::Quality(Quality::Good),
+            ..settings.clone()
+        };
+        let out265 = dir.join("q.mp4");
+        if quiet(&job, &hevc, &out265).is_ok() {
+            let info = probe::probe(&out265).unwrap();
+            assert_eq!(info.video.as_ref().unwrap().codec, "hevc");
+            let est = estimate_by_samples(&job, &hevc, &AtomicBool::new(false)).unwrap();
+            let actual = std::fs::metadata(&out265).unwrap().len() as f64;
+            eprintln!("x265 estimate {est:.0} actual {actual:.0}");
+            assert!(est > actual * 0.4 && est < actual * 2.5);
+        } else {
+            eprintln!("libx265 not available, skipping");
+        }
+
+        let gif = Settings {
+            format: Format::Gif,
+            height: 180,
+            fps: 10.0,
+            ..settings.clone()
+        };
+        let short = Job {
+            timeline: job.timeline.slice(0.0, 3.0),
+            ..job.clone()
+        };
+        let out_gif = dir.join("a.gif");
+        quiet(&short, &gif, &out_gif).unwrap();
+        let info = probe::probe(&out_gif).unwrap();
+        let v = info.video.unwrap();
+        assert_eq!((v.width, v.height), (320, 180));
+        assert!(std::fs::metadata(&out_gif).unwrap().len() > 1000);
         std::fs::remove_dir_all(dir).ok();
     }
 }

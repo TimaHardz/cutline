@@ -68,6 +68,9 @@ pub struct TimelineView {
     pub selected: Option<u64>,
     /// Other selected clips (multi-select), besides `selected`.
     pub group: Vec<u64>,
+    /// In and out marks (I / O keys), for exporting part of the timeline.
+    pub mark_in: Option<f64>,
+    pub mark_out: Option<f64>,
     drag: Option<Drag>,
     context_clip: Option<u64>,
 }
@@ -79,6 +82,8 @@ impl Default for TimelineView {
             offset: 0.0,
             selected: None,
             group: Vec::new(),
+            mark_in: None,
+            mark_out: None,
             drag: None,
             context_clip: None,
         }
@@ -109,6 +114,14 @@ impl TimelineView {
     pub fn select(&mut self, id: Option<u64>) {
         self.selected = id;
         self.group.clear();
+    }
+
+    /// The marked range, if both marks are set and in order.
+    pub fn marks(&self) -> Option<(f64, f64)> {
+        match (self.mark_in, self.mark_out) {
+            (Some(a), Some(b)) if b - a > 0.01 => Some((a, b)),
+            _ => None,
+        }
     }
 
     pub fn is_selected(&self, id: u64) -> bool {
@@ -611,6 +624,42 @@ impl TimelineView {
                     }
                     self.select(ids.first().copied());
                     self.group = ids.into_iter().skip(1).collect();
+                }
+            }
+        }
+
+        // In/out marks: a band on the ruler and flags at each end.
+        let ruler_band = |a: f64, b: f64| {
+            Rect::from_x_y_ranges(
+                x_of(a).max(area.left())..=x_of(b).min(area.right()),
+                (rect.top() + RULER_H - 6.0)..=(rect.top() + RULER_H),
+            )
+        };
+        let mark_color = theme::main_light();
+        if let Some((a, b)) = self.marks() {
+            painter.rect_filled(ruler_band(a, b), 2.0, mark_color.gamma_multiply(0.6));
+            painter.rect_filled(
+                Rect::from_x_y_ranges(x_of(a)..=x_of(b), (rect.top() + RULER_H)..=rect.bottom()),
+                0.0,
+                mark_color.gamma_multiply(0.06),
+            );
+        }
+        for (m, label) in [(self.mark_in, "I"), (self.mark_out, "O")] {
+            if let Some(t) = m {
+                let x = x_of(t);
+                if area.x_range().contains(x) {
+                    painter.vline(
+                        x,
+                        (rect.top() + 2.0)..=rect.bottom(),
+                        Stroke::new(1.0, mark_color),
+                    );
+                    painter.text(
+                        Pos2::new(x + 3.0, rect.top() + 2.0),
+                        Align2::LEFT_TOP,
+                        label,
+                        FontId::proportional(10.0),
+                        mark_color,
+                    );
                 }
             }
         }

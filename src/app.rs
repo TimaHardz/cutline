@@ -3,9 +3,10 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
-use egui::{Color32, Key, Modifiers, RichText, TextureHandle, TextureOptions};
+use egui::{Key, Modifiers, RichText, TextureHandle, TextureOptions};
 
-use crate::export::{self, Encoder, ExportJob, Progress, Settings, SizeMode};
+use crate::export;
+use crate::export_dialog::ExportDialog;
 use crate::layout;
 use crate::model::{ClipRef, History, Timeline, TrackKind};
 use crate::player::{Player, Scene};
@@ -38,36 +39,6 @@ type SavedState = (Timeline, Option<Canvas>, [u8; 3]);
 
 const AUTOSAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
-const RESOLUTIONS: [u32; 6] = [360, 480, 720, 1080, 1440, 2160];
-const FRAME_RATES: [f64; 9] = [0.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0];
-const AUDIO_KBPS: [u32; 6] = [64, 96, 128, 192, 256, 320];
-
-pub(crate) struct ExportDialog {
-    pub(crate) open: bool,
-    height: u32,
-    /// 0.0 = same as source.
-    fps: f64,
-    encoder: Encoder,
-    use_target: bool,
-    video_mbps: f32,
-    target_mb: f64,
-    two_pass: bool,
-    audio_kbps: u32,
-    encoders: Option<Vec<Encoder>>,
-    encoders_rx: Option<Receiver<Vec<Encoder>>>,
-    job: Option<RunningExport>,
-    last: Option<String>,
-}
-
-pub(crate) struct RunningExport {
-    job: ExportJob,
-    rx: Receiver<Progress>,
-    started: Instant,
-    fraction: f64,
-    pass: u8,
-    predicted: f64,
-}
-
 pub struct CutlineApp {
     pub(crate) update: UpdateState,
     pub(crate) thumbs: crate::thumbs::Thumbnails,
@@ -77,7 +48,6 @@ pub struct CutlineApp {
     pub(crate) bin_marquee: Option<(egui::Pos2, Vec<PathBuf>)>,
     /// Clip whose crop is being edited in the preview.
     pub(crate) crop_mode: Option<u64>,
-    pub(crate) logo: Option<TextureHandle>,
     pub(crate) media: Vec<Arc<MediaInfo>>,
     pub(crate) errors: Vec<String>,
     pub(crate) import_tx: Sender<ImportResult>,
@@ -117,11 +87,6 @@ impl CutlineApp {
             Some(rx) => UpdateState::Checking(rx),
             None => UpdateState::Disabled,
         };
-        // Probe GPU encoders in the background: a test encode takes a moment.
-        let (enc_tx, enc_rx) = channel();
-        std::thread::spawn(move || {
-            let _ = enc_tx.send(export::available_encoders());
-        });
         let mut app = Self {
             update,
             auto_add: open.clone(),
@@ -153,23 +118,8 @@ impl CutlineApp {
             bin_selected: Vec::new(),
             bin_marquee: None,
             crop_mode: None,
-            logo: None,
             texture: None,
-            export: ExportDialog {
-                open: false,
-                height: 1080,
-                fps: 0.0,
-                encoder: Encoder::X264,
-                use_target: false,
-                video_mbps: 8.0,
-                target_mb: 10.0,
-                two_pass: true,
-                audio_kbps: 192,
-                encoders: None,
-                encoders_rx: Some(enc_rx),
-                job: None,
-                last: None,
-            },
+            export: ExportDialog::new(),
         };
         crate::theme::apply(&cc.egui_ctx);
         app.import(open, &cc.egui_ctx);
@@ -259,16 +209,6 @@ impl CutlineApp {
                 };
             }
         }
-        if let Some(rx) = &self.export.encoders_rx {
-            if let Ok(list) = rx.try_recv() {
-                // Default to the GPU encoder when there is one: it's much faster.
-                if list.contains(&Encoder::AmfH264) {
-                    self.export.encoder = Encoder::AmfH264;
-                }
-                self.export.encoders = Some(list);
-                self.export.encoders_rx = None;
-            }
-        }
     }
 
     pub(crate) fn fps(&self) -> f64 {
@@ -301,8 +241,7 @@ impl CutlineApp {
             fps,
         };
         self.canvas = Some(canvas);
-        self.export.height = canvas.short_side().min(2160);
-        self.export.video_mbps = export::suggested_kbps((w, h), fps) as f32 / 1000.0;
+        self.export.choice.video_mbps = export::suggested_kbps((w, h), fps) as f32 / 1000.0;
     }
 
     pub(crate) fn add_to_timeline(&mut self, media: Arc<MediaInfo>) {
@@ -603,9 +542,6 @@ impl CutlineApp {
             self.saved.0 = Timeline::default();
         }
         self.recovery_applied = false;
-        if let Some(c) = self.canvas {
-            self.export.height = c.short_side().min(2160);
-        }
         self.sync_scene();
         self.player.seek(0.0);
     }
@@ -708,6 +644,22 @@ impl CutlineApp {
         }
         if self.crop_mode.is_some() && (key(none, Key::Enter) || key(none, Key::Escape)) {
             self.crop_mode = None;
+        }
+        if key(none, Key::I) {
+            self.view.mark_in = Some(t);
+            if self.view.mark_out.is_some_and(|o| o <= t) {
+                self.view.mark_out = None;
+            }
+        }
+        if key(none, Key::O) {
+            self.view.mark_out = Some(t);
+            if self.view.mark_in.is_some_and(|i| i >= t) {
+                self.view.mark_in = None;
+            }
+        }
+        if key(Modifiers::ALT, Key::X) {
+            self.view.mark_in = None;
+            self.view.mark_out = None;
         }
         if key(none, Key::S) {
             self.split();
@@ -882,295 +834,6 @@ impl CutlineApp {
             self.texture = None;
         }
     }
-
-    fn poll_export(&mut self) {
-        let Some(run) = &mut self.export.job else {
-            return;
-        };
-        let mut finished = None;
-        while let Ok(p) = run.rx.try_recv() {
-            match p {
-                Progress::Running { fraction, pass } => {
-                    run.fraction = fraction;
-                    run.pass = pass;
-                }
-                Progress::Done { path, bytes } => {
-                    let diff = (bytes as f64 - run.predicted) / run.predicted.max(1.0) * 100.0;
-                    finished = Some(format!(
-                        "Saved {} in {:.0} s.\nActual size {}, predicted {} ({diff:+.1}%).",
-                        path.display(),
-                        run.started.elapsed().as_secs_f64(),
-                        mb(bytes as f64),
-                        mb(run.predicted),
-                    ));
-                    reveal(&path);
-                }
-                Progress::Failed(e) => finished = Some(format!("Export failed. {e}")),
-                Progress::Cancelled => finished = Some("Export cancelled.".into()),
-            }
-        }
-        if let Some(msg) = finished {
-            self.export.last = Some(msg);
-            self.export.job = None;
-        }
-    }
-
-    fn export_window(&mut self, ctx: &egui::Context) {
-        self.poll_export();
-        if !self.export.open {
-            return;
-        }
-        let canvas = self.canvas.unwrap_or(Canvas {
-            width: 1920,
-            height: 1080,
-            fps: 30.0,
-        });
-        let duration = self.timeline.duration();
-        let mut open = self.export.open;
-        let mut start = false;
-        let mut cancel = false;
-        egui::Window::new("Export MP4")
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(ctx.content_rect().center())
-            .show(ctx, |ui| {
-            let d = &mut self.export;
-            let busy = d.job.is_some();
-            ui.add_enabled_ui(!busy, |ui| {
-                egui::Grid::new("export").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                    ui.label("Resolution");
-                    egui::ComboBox::from_id_salt("res").selected_text(res_label(d.height, canvas)).show_ui(ui, |ui| {
-                        for h in RESOLUTIONS {
-                            ui.selectable_value(&mut d.height, h, res_label(h, canvas));
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Frame rate");
-                    egui::ComboBox::from_id_salt("fps").selected_text(fps_label(d.fps, canvas.fps)).show_ui(ui, |ui| {
-                        for f in FRAME_RATES {
-                            ui.selectable_value(&mut d.fps, f, fps_label(f, canvas.fps));
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Encoder");
-                    match &d.encoders {
-                        None => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Checking GPU…");
-                            });
-                        }
-                        Some(list) => {
-                            egui::ComboBox::from_id_salt("enc").selected_text(d.encoder.label()).show_ui(ui, |ui| {
-                                for e in list {
-                                    ui.selectable_value(&mut d.encoder, *e, e.label());
-                                }
-                            });
-                        }
-                    }
-                    ui.end_row();
-
-                    ui.label("Size");
-                    theme::tabs(ui, "size_mode", &mut d.use_target, &[(false, "Bitrate"), (true, "Target file size")]);
-                    ui.end_row();
-
-                    let out_size = export::output_size((canvas.width, canvas.height), d.height);
-                    let out_fps = if d.fps > 0.0 { d.fps } else { canvas.fps };
-                    if d.use_target {
-                        ui.label("Target");
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut d.target_mb).range(0.5..=50_000.0).speed(0.5).suffix(" MB"),
-                            );
-                            for (label, size) in [("Discord 10 MB", 10.0), ("25 MB", 25.0), ("50 MB", 50.0)] {
-                                if ui.small_button(label).clicked() {
-                                    d.target_mb = size;
-                                }
-                            }
-                        });
-                    } else {
-                        ui.label("Video bitrate");
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Slider::new(&mut d.video_mbps, 0.5..=100.0)
-                                    .logarithmic(true)
-                                    .suffix(" Mbps")
-                                    .max_decimals(1),
-                            );
-                            let suggested = export::suggested_kbps(out_size, out_fps) as f32 / 1000.0;
-                            if ui.small_button(format!("Suggested: {suggested}")).clicked() {
-                                d.video_mbps = suggested;
-                            }
-                        });
-                    }
-                    ui.end_row();
-
-                    ui.label("Audio");
-                    egui::ComboBox::from_id_salt("abr").selected_text(format!("AAC {} kbps", d.audio_kbps)).show_ui(
-                        ui,
-                        |ui| {
-                            for k in AUDIO_KBPS {
-                                ui.selectable_value(&mut d.audio_kbps, k, format!("AAC {k} kbps"));
-                            }
-                        },
-                    );
-                    ui.end_row();
-
-                    if d.encoder.supports_two_pass() {
-                        ui.label("Passes");
-                        ui.add(theme::toggle(&mut d.two_pass, "2-pass (accurate size, slower)"));
-                        ui.end_row();
-                    }
-                });
-            });
-
-            ui.separator();
-            let settings = d.settings(canvas.fps);
-            let out_size = export::output_size((canvas.width, canvas.height), d.height);
-            match settings.video_kbps(duration) {
-                Some(v) => {
-                    let bytes = export::estimate_bytes(v, d.audio_kbps as f64, duration);
-                    let accuracy = if d.encoder.supports_two_pass() && !d.two_pass {
-                        "1-pass can drift 5–10%"
-                    } else {
-                        "usually within 2–3%"
-                    };
-                    ui.label(RichText::new(format!("Estimated size: {}", mb(bytes))).strong().size(16.0));
-                    ui.weak(format!(
-                        "{}×{} · {:.1} Mbps video · {} long · {accuracy}",
-                        out_size.0,
-                        out_size.1,
-                        v / 1000.0,
-                        probe::format_duration(duration)
-                    ));
-                    let suggested = export::suggested_kbps(out_size, settings.fps) as f64;
-                    if v < suggested * 0.35 {
-                        ui.colored_label(
-                            Color32::from_rgb(255, 190, 80),
-                            "Low bitrate for this resolution. A lower resolution will look sharper.",
-                        );
-                    }
-                }
-                None => {
-                    ui.colored_label(Color32::LIGHT_RED, "Target size is too small for this video's length.");
-                }
-            }
-
-            ui.add_space(6.0);
-            let progress = d.job.as_ref().map(|r| r.fraction as f32);
-            let full = ui.available_width();
-            if theme::progress_button(ui, "Export", progress, full).clicked()
-                && settings.video_kbps(duration).is_some()
-            {
-                start = true;
-            }
-            if let Some(run) = &d.job {
-                let elapsed = run.started.elapsed().as_secs_f64();
-                let remaining = if run.fraction > 0.02 { elapsed / run.fraction - elapsed } else { f64::NAN };
-                let pass = if settings.two_pass && settings.encoder.supports_two_pass() {
-                    format!("Pass {} of 2 · ", run.pass)
-                } else {
-                    String::new()
-                };
-                ui.horizontal(|ui| {
-                    let left = if remaining.is_finite() { format!(" · about {remaining:.0} s left") } else { String::new() };
-                    ui.label(format!("{pass}{elapsed:.0} s elapsed{left}"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::hold_button(ui, "Hold to cancel", theme::danger()).changed() {
-                            cancel = true;
-                        }
-                    });
-                });
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-            }
-            if let Some(msg) = &d.last {
-                ui.label(msg);
-            }
-        });
-        self.export.open = open;
-
-        if cancel {
-            if let Some(run) = &self.export.job {
-                run.job.cancel();
-            }
-        }
-        if start {
-            self.start_export(ctx, canvas, duration);
-        }
-    }
-
-    fn start_export(&mut self, ctx: &egui::Context, canvas: Canvas, duration: f64) {
-        let first = self.timeline.all_clips().next().map(|c| c.path.clone());
-        let default_name = first
-            .as_ref()
-            .map(|p| {
-                format!(
-                    "{} edit.mp4",
-                    p.file_stem().unwrap_or_default().to_string_lossy()
-                )
-            })
-            .unwrap_or_else(|| "export.mp4".into());
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter("MP4 video", &["mp4"])
-            .set_file_name(default_name);
-        if let Some(dir) = first.as_ref().and_then(|p| p.parent()) {
-            dialog = dialog.set_directory(dir);
-        }
-        let Some(mut path) = dialog.save_file() else {
-            return;
-        };
-        if path.extension().is_none() {
-            path.set_extension("mp4");
-        }
-        let settings = self.export.settings(canvas.fps);
-        let predicted = settings.video_kbps(duration).map_or(0.0, |v| {
-            export::estimate_bytes(v, settings.audio_kbps as f64, duration)
-        });
-        let (tx, rx) = channel();
-        let job = export::start(
-            export::Job {
-                timeline: self.timeline.clone(),
-                canvas: canvas.size(),
-                background: self.background,
-            },
-            settings,
-            path,
-            tx,
-            ctx.clone(),
-        );
-        self.export.last = None;
-        self.export.job = Some(RunningExport {
-            job,
-            rx,
-            started: Instant::now(),
-            fraction: 0.0,
-            pass: 1,
-            predicted,
-        });
-    }
-}
-
-impl ExportDialog {
-    fn settings(&self, source_fps: f64) -> Settings {
-        Settings {
-            height: self.height,
-            fps: if self.fps > 0.0 { self.fps } else { source_fps },
-            encoder: self.encoder,
-            size: if self.use_target {
-                SizeMode::TargetMb(self.target_mb)
-            } else {
-                SizeMode::Bitrate {
-                    video_kbps: (self.video_mbps * 1000.0).round() as u32,
-                }
-            },
-            two_pass: self.two_pass,
-            audio_kbps: self.audio_kbps,
-        }
-    }
 }
 
 impl eframe::App for CutlineApp {
@@ -1197,33 +860,44 @@ impl eframe::App for CutlineApp {
             .frame(layout::gap_frame(14.0, 14.0, 8.0, 4.0))
             .show(ui, |ui| self.top_bar(ui));
 
-        // The timeline grows with its tracks, up to about half the window.
+        // Every panel edge can be dragged; the preview takes what is left,
+        // so making one area bigger makes its neighbours smaller.
+        let screen_h = ctx.content_rect().height();
         let rows_h = crate::timeline::rows_height(&self.timeline);
-        let max_h = (ctx.content_rect().height() * 0.5).max(220.0);
-        egui::Panel::bottom("timeline")
-            .exact_size((rows_h + 80.0).clamp(200.0, max_h))
+        let timeline = egui::Panel::bottom("timeline")
+            .resizable(true)
+            .default_size((rows_h + 80.0).clamp(220.0, screen_h * 0.5))
+            .size_range(150.0..=(screen_h * 0.8).max(160.0))
+            .show_separator_line(false)
             .frame(layout::gap_frame(g, g, 0.0, g))
-            .show(ui, |ui| layout::card(ui, |ui| self.timeline_panel(ui)));
+            .show(ui, |ui| layout::card(ui, |ui| self.timeline_panel(ui)))
+            .response
+            .rect;
 
-        egui::Panel::left("bin")
+        let bin = egui::Panel::left("bin")
             .default_size(320.0)
-            .size_range(220.0..=600.0)
+            .size_range(160.0..=900.0)
             .resizable(true)
             .show_separator_line(false)
             .frame(layout::gap_frame(g, 0.0, g, g))
-            .show(ui, |ui| layout::card(ui, |ui| self.media_bin(ui)));
+            .show(ui, |ui| layout::card(ui, |ui| self.media_bin(ui)))
+            .response
+            .rect;
 
-        egui::Panel::right("inspector")
+        let inspector = egui::Panel::right("inspector")
             .default_size(260.0)
-            .size_range(200.0..=420.0)
+            .size_range(200.0..=700.0)
             .resizable(true)
             .show_separator_line(false)
             .frame(layout::gap_frame(0.0, g, g, g))
-            .show(ui, |ui| layout::card(ui, |ui| self.inspector(ui)));
+            .show(ui, |ui| layout::card(ui, |ui| self.inspector(ui)))
+            .response
+            .rect;
 
         egui::CentralPanel::default()
             .frame(layout::gap_frame(g, g, g, g))
             .show(ui, |ui| layout::card(ui, |ui| self.preview(ui)));
+        layout::paint_grips(ctx, timeline, bin, inspector);
 
         self.maybe_commit_edit(ctx);
         self.sync_scene();
@@ -1240,32 +914,7 @@ impl eframe::App for CutlineApp {
     }
 }
 
-fn res_label(h: u32, canvas: Canvas) -> String {
-    let (w, hh) = export::output_size(canvas.size(), h);
-    let name = match h {
-        1440 => "1440p (2K)".to_string(),
-        2160 => "2160p (4K)".to_string(),
-        _ => format!("{h}p"),
-    };
-    let source = if h == canvas.short_side() {
-        " · source"
-    } else {
-        ""
-    };
-    format!("{name} · {w}×{hh}{source}")
-}
-
-fn fps_label(f: f64, source: f64) -> String {
-    if f <= 0.0 {
-        format!("Source ({source:.2})")
-    } else if f.fract() == 0.0 {
-        format!("{f:.0}")
-    } else {
-        format!("{f:.3}")
-    }
-}
-
-fn human_secs(s: f64) -> String {
+pub(crate) fn human_secs(s: f64) -> String {
     if s < 60.0 {
         format!("{:.0} s", s.max(1.0))
     } else {
@@ -1273,7 +922,7 @@ fn human_secs(s: f64) -> String {
     }
 }
 
-fn mb(bytes: f64) -> String {
+pub(crate) fn mb(bytes: f64) -> String {
     if bytes >= 1e9 {
         format!("{:.2} GB", bytes / 1e9)
     } else {
@@ -1282,7 +931,7 @@ fn mb(bytes: f64) -> String {
 }
 
 /// Opens the folder containing `path` with the file selected.
-fn reveal(path: &std::path::Path) {
+pub(crate) fn reveal(path: &std::path::Path) {
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("explorer")

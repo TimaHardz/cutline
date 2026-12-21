@@ -591,6 +591,53 @@ impl Timeline {
         }
     }
 
+    /// The part of the timeline between `t0` and `t1`, moved to start at 0.
+    /// Clips crossing the edges are trimmed.
+    pub fn slice(&self, t0: f64, t1: f64) -> Timeline {
+        let mut out = self.clone();
+        for t in out.video.iter_mut().chain(out.audio.iter_mut()) {
+            t.clips = t
+                .clips
+                .iter()
+                .filter_map(|c| {
+                    let s = c.start.max(t0);
+                    let e = c.end().min(t1);
+                    if e - s < 1e-3 {
+                        return None;
+                    }
+                    let mut c = c.clone();
+                    let cut_front = s - c.start;
+                    c.src_in += cut_front;
+                    c.src_out = c.src_in + (e - s);
+                    c.start = s - t0;
+                    let d = c.duration();
+                    c.fade_in = (c.fade_in - cut_front).max(0.0).min(d);
+                    c.fade_out = c.fade_out.min(d);
+                    Some(c)
+                })
+                .collect();
+        }
+        out.normalize();
+        out
+    }
+
+    /// Only the given clips; the main track closes up the gaps they leave.
+    pub fn only(&self, ids: &[u64]) -> Timeline {
+        let mut out = self.clone();
+        for t in out.video.iter_mut().chain(out.audio.iter_mut()) {
+            t.clips.retain(|c| ids.contains(&c.id));
+        }
+        out.normalize();
+        let start = out
+            .all_clips()
+            .map(|c| c.start)
+            .fold(f64::INFINITY, f64::min);
+        if start.is_finite() && start > 0.0 {
+            out = out.slice(start, out.duration());
+        }
+        out
+    }
+
     /// Timeline times of every clip edge, for snapping.
     pub fn edges(&self, except: Option<u64>) -> Vec<f64> {
         let mut out = vec![0.0];
@@ -791,6 +838,26 @@ mod tests {
         assert!(
             (Transform::default().fill_scale((1920, 1080), (1080, 1920)) - 3.160_494).abs() < 1e-3
         );
+    }
+
+    #[test]
+    fn slices_and_keeps_selected() {
+        let m = video("a.mp4", 10.0);
+        let mut tl = Timeline::default();
+        let a = tl.append(m.clone());
+        let b = tl.append(m.clone());
+        // Main: a 0–10, b 10–20. Slice 5–12 keeps 5 s of a and 2 s of b.
+        let s = tl.slice(5.0, 12.0);
+        assert!((s.duration() - 7.0).abs() < 1e-9);
+        let ca = &s.video[0].clips[0];
+        assert!((ca.src_in - 5.0).abs() < 1e-9 && ca.start == 0.0);
+        let cb = &s.video[0].clips[1];
+        assert!((cb.start - 5.0).abs() < 1e-9 && (cb.src_out - 2.0).abs() < 1e-9);
+        // Only b: it moves to the start.
+        let o = tl.only(&[b]);
+        assert_eq!(o.clip_count(), 1);
+        assert_eq!(o.video[0].clips[0].start, 0.0);
+        assert!((tl.only(&[a]).duration() - 10.0).abs() < 1e-9);
     }
 
     #[test]
