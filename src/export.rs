@@ -814,6 +814,14 @@ mod tests {
     /// Real end-to-end export with the system ffmpeg, checking the size prediction.
     #[test]
     fn exports_two_cuts_within_size_estimate() {
+        // If a stage hangs (seen on Windows CI), say which one instead of
+        // stalling the whole run.
+        static STAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(240));
+            eprintln!("export test stuck at stage {}", STAGE.load(Ordering::SeqCst));
+            std::process::exit(3);
+        });
         let dir = std::env::temp_dir().join(format!("cutline-export-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("src.mp4");
@@ -880,6 +888,7 @@ mod tests {
             two_pass: true,
             audio_kbps: 128,
         };
+        STAGE.store(1, Ordering::SeqCst);
         let out = dir.join("out.mp4");
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = AtomicBool::new(false);
@@ -932,10 +941,12 @@ mod tests {
             size: SizeMode::Quality(Quality::Good),
             ..settings.clone()
         };
+        STAGE.store(2, Ordering::SeqCst);
         let out265 = dir.join("q.mp4");
         if quiet(&job, &hevc, &out265).is_ok() {
             let info = probe::probe(&out265).unwrap();
             assert_eq!(info.video.as_ref().unwrap().codec, "hevc");
+            STAGE.store(3, Ordering::SeqCst);
             let est = estimate_by_samples(&job, &hevc, &AtomicBool::new(false)).unwrap();
             let actual = std::fs::metadata(&out265).unwrap().len() as f64;
             eprintln!("x265 estimate {est:.0} actual {actual:.0}");
@@ -954,6 +965,7 @@ mod tests {
             timeline: job.timeline.slice(0.0, 3.0),
             ..job.clone()
         };
+        STAGE.store(4, Ordering::SeqCst);
         let out_gif = dir.join("a.gif");
         quiet(&short, &gif, &out_gif).unwrap();
         let info = probe::probe(&out_gif).unwrap();
