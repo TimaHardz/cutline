@@ -93,6 +93,8 @@ impl Default for TimelineView {
 #[derive(Default)]
 pub struct Output {
     pub seek: Option<f64>,
+    /// The playhead is being dragged.
+    pub scrubbing: bool,
     /// A context-menu action the app should run on a clip.
     pub action: Option<(ClipAction, u64)>,
 }
@@ -108,6 +110,9 @@ pub enum ClipAction {
 
 /// Waveform resolution: peaks per second of audio (see `thumbs::make_peaks`).
 pub const PEAKS_PER_SECOND: f64 = 50.0;
+
+/// Smallest zoom (pixels per second): enough to fit many hours on screen.
+pub const MIN_ZOOM: f32 = 0.02;
 
 impl TimelineView {
     /// Selects one clip (or none), dropping any multi-selection.
@@ -166,7 +171,7 @@ impl TimelineView {
 
     pub fn fit(&mut self, duration: f64, width: f32) {
         if duration > 0.0 {
-            self.zoom = ((width - HEADER_W - 40.0) / duration as f32).clamp(0.5, 2000.0);
+            self.zoom = ((width - HEADER_W - 40.0) / duration as f32).clamp(MIN_ZOOM, 2000.0);
             self.offset = 0.0;
         }
     }
@@ -198,7 +203,7 @@ impl TimelineView {
             if zoom_delta != 1.0 {
                 let px = pointer.map_or(area.center().x, |p| p.x) - area.left();
                 let t_at = self.offset + (px / self.zoom) as f64;
-                self.zoom = (self.zoom * zoom_delta).clamp(0.5, 2000.0);
+                self.zoom = (self.zoom * zoom_delta).clamp(MIN_ZOOM, 2000.0);
                 self.offset = t_at - (px / self.zoom) as f64;
             } else if scroll.x != 0.0 || scroll.y != 0.0 {
                 let delta = if scroll.x != 0.0 { scroll.x } else { scroll.y };
@@ -742,6 +747,7 @@ impl TimelineView {
                 Color32::from_gray(130),
             );
         }
+        out.scrubbing = matches!(self.drag, Some(Drag::Scrub));
         out
     }
 
@@ -1047,13 +1053,13 @@ impl TimelineView {
     ) {
         // Pick a tick step that leaves ~80 px between labels.
         let steps = [
-            0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
-            3600.0,
+            0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0,
+            1800.0, 3600.0, 7200.0,
         ];
         let step = steps
             .into_iter()
             .find(|s| (*s as f32) * self.zoom >= 80.0)
-            .unwrap_or(3600.0);
+            .unwrap_or(7200.0);
         let mut t = (self.offset / step).floor() * step;
         while t <= until + step {
             let x = x_of(t);
@@ -1116,7 +1122,9 @@ fn snap(t: f64, edges: &[f64], playhead: f64, zoom: f32) -> Option<f64> {
 fn ruler_label(t: f64, step: f64) -> String {
     let m = (t / 60.0) as u64;
     let s = t % 60.0;
-    if step < 1.0 {
+    if t >= 3600.0 {
+        format!("{}:{:02}:{:02}", m / 60, m % 60, s.round() as u64)
+    } else if step < 1.0 {
         format!("{m}:{s:04.1}")
     } else {
         format!("{m}:{:02}", s.round() as u64)

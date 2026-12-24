@@ -84,6 +84,7 @@ pub struct CutlineApp {
     /// Waiting for a key press to give to this action.
     pub(crate) capture: Option<crate::shortcuts::Action>,
     pub(crate) capture_note: Option<String>,
+    pub(crate) timeline_was_empty: bool,
 }
 
 impl CutlineApp {
@@ -132,6 +133,7 @@ impl CutlineApp {
             shortcuts_open: false,
             capture: None,
             capture_note: None,
+            timeline_was_empty: true,
         };
         crate::theme::apply(&cc.egui_ctx);
         app.import(open, &cc.egui_ctx);
@@ -410,6 +412,7 @@ impl CutlineApp {
             self.run_action(action, id);
         }
         self.ensure_canvas();
+        self.player.set_scrubbing(out.scrubbing);
         if let Some(seek) = out.seek {
             self.sync_scene();
             self.player.seek(seek);
@@ -668,6 +671,8 @@ impl CutlineApp {
     /// On close: unsaved work stays in the autosave and is offered next
     /// launch; a clean project leaves nothing behind.
     fn on_close(&mut self) {
+        // Exports and proxies stop with the app instead of running on unseen.
+        export::kill_all();
         if self.dirty() && !self.timeline.is_empty() {
             self.autosave(true);
         } else if self.recovery.is_none() {

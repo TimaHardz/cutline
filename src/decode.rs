@@ -32,6 +32,19 @@ fn open_stream(
         ts => ts as f64 * tb,
     };
     let index = stream.index();
+    let mut input = input;
+    // Skip the other streams' data entirely. For a 2-hour recording this
+    // means reading a few hundred MB of audio instead of the whole file.
+    for i in 0..input.nb_streams() as usize {
+        if i != index {
+            if let Some(mut s) = input.stream_mut(i) {
+                // SAFETY: plain field write on a stream owned by `input`.
+                unsafe {
+                    (*s.as_mut_ptr()).discard = ffmpeg::ffi::AVDiscard::AVDISCARD_ALL;
+                }
+            }
+        }
+    }
     Ok((input, index, tb, start))
 }
 
@@ -169,6 +182,31 @@ impl VideoReader {
         loop {
             match self.decode_next() {
                 Some(t) if t + half >= src_t => return true,
+                Some(_) => continue,
+                None => return self.last.is_some(),
+            }
+        }
+    }
+
+    /// Like `goto`, but for scrubbing: instead of always decoding all the way
+    /// from the previous keyframe (slow with OBS's long keyframe gaps), it
+    /// stops after a short time budget and shows the closest frame so far.
+    pub fn goto_fast(&mut self, src_t: f64, budget: std::time::Duration) -> bool {
+        if self.still {
+            return self.goto(src_t);
+        }
+        let half = 0.5 / self.fps;
+        match self.current_time() {
+            Some(t) if src_t + half >= t && src_t < t + half => return true,
+            // Slightly ahead: keep decoding forward from here.
+            Some(t) if src_t > t && src_t <= t + 3.0 => {}
+            _ => self.seek(src_t),
+        }
+        let started = std::time::Instant::now();
+        loop {
+            match self.decode_next() {
+                Some(t) if t + half >= src_t => return true,
+                Some(_) if started.elapsed() >= budget => return true,
                 Some(_) => continue,
                 None => return self.last.is_some(),
             }
@@ -368,5 +406,63 @@ mod tests {
         a.seek(2.0);
         let (t0, s) = a.next_chunk().unwrap();
         assert!(t0 <= 2.0 + 0.05 && !s.is_empty(), "audio t0 {t0}");
+    }
+
+    /// Timings for the steps that make a long recording feel slow. Set
+    /// CUTLINE_LONG to a big file and run with
+    /// `cargo test --release bench_long -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_long() {
+        let Ok(path) = std::env::var("CUTLINE_LONG") else {
+            return;
+        };
+        let path = Path::new(&path);
+        ffmpeg::init().unwrap();
+        let time = |name: &str, f: &mut dyn FnMut()| {
+            let s = std::time::Instant::now();
+            f();
+            eprintln!("{name}: {:.0} ms", s.elapsed().as_secs_f64() * 1000.0);
+        };
+        let mut media = None;
+        time("probe", &mut || {
+            media = Some(crate::probe::probe(path).unwrap())
+        });
+        let media = media.unwrap();
+        let mut r = None;
+        time("open video", &mut || {
+            r = Some(VideoReader::open(path, (1280, 720), false).unwrap())
+        });
+        let mut r = r.unwrap();
+        time("first frame", &mut || {
+            r.goto(0.0);
+            r.rgba().unwrap();
+        });
+        for t in [3600.0, 120.0, 7000.0, 3601.5] {
+            time(&format!("seek to {t}"), &mut || {
+                r.goto(t);
+                r.rgba().unwrap();
+            });
+        }
+        time("scrub 20 steps of 0.5 s", &mut || {
+            for i in 0..20 {
+                r.goto(1800.0 + i as f64 * 0.5);
+                r.rgba().unwrap();
+            }
+        });
+        let fps = r.fps;
+        time("play 4 s", &mut || {
+            for i in 0..(fps * 4.0) as usize {
+                r.goto(500.0 + i as f64 / fps);
+                r.rgba().unwrap();
+            }
+        });
+        time("filmstrip", &mut || {
+            crate::thumbs::bench_strip(&media);
+        });
+        time("waveform", &mut || {
+            let p = crate::thumbs::make_peaks(path, media.duration_s);
+            eprintln!("  {} peaks", p.len());
+        });
     }
 }

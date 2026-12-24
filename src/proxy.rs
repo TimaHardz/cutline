@@ -41,6 +41,11 @@ pub fn proxy_dir() -> Option<PathBuf> {
 }
 
 fn proxy_name(path: &Path) -> String {
+    format!("{}.mp4", file_key(path))
+}
+
+/// Name for derived files of `path` that changes when the file does.
+pub(crate) fn file_key(path: &Path) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
     if let Ok(meta) = std::fs::metadata(path) {
@@ -49,7 +54,7 @@ fn proxy_name(path: &Path) -> String {
             t.hash(&mut h);
         }
     }
-    format!("{:016x}.mp4", h.finish())
+    format!("{:016x}", h.finish())
 }
 
 enum Msg {
@@ -278,25 +283,58 @@ fn make_proxy(src: &Path, dst: &Path, duration: f64, progress: &dyn Fn(f32)) -> 
             .map_err(|e| format!("couldn't start FFmpeg: {e}"))?;
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
+        let pid = child.id();
+        crate::export::track(pid);
         let err = std::thread::spawn(move || {
             let mut s = String::new();
             let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
             s
         });
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Some(us) = line
-                .strip_prefix("out_time_us=")
-                .and_then(|v| v.parse::<f64>().ok())
-            {
-                progress((us / 1e6 / duration.max(0.001)).clamp(0.0, 1.0) as f32);
+        // Progress lines arrive on another thread, so a hung FFmpeg can be
+        // noticed and stopped instead of blocking every later proxy.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut last_move = std::time::Instant::now();
+        let mut stalled = false;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(line) => {
+                    if let Some(us) = line
+                        .strip_prefix("out_time_us=")
+                        .and_then(|v| v.parse::<f64>().ok())
+                    {
+                        last_move = std::time::Instant::now();
+                        progress((us / 1e6 / duration.max(0.001)).clamp(0.0, 1.0) as f32);
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if last_move.elapsed().as_secs() >= 120 {
+                        stalled = true;
+                        let _ = child.kill();
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        crate::export::untrack(pid);
         last_err = err.join().unwrap_or_default();
+        if stalled {
+            last_err = "FFmpeg stopped making progress".into();
+        }
         if ok {
             return std::fs::rename(&part, dst).map_err(|e| e.to_string());
         }
         let _ = std::fs::remove_file(&part);
+        if crate::export::shutting_down() {
+            break;
+        }
     }
     Err(last_err
         .lines()

@@ -263,6 +263,47 @@ pub fn ffmpeg_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("ffmpeg"))
 }
 
+/// FFmpeg processes running right now (exports, estimates, proxies), so
+/// they can be stopped when Cutline closes instead of running on alone.
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn track(pid: u32) {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+}
+
+pub(crate) fn untrack(pid: u32) {
+    RUNNING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|p| *p != pid);
+}
+
+pub(crate) fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::SeqCst)
+}
+
+/// Stops every FFmpeg process Cutline started. Called when the app closes.
+pub fn kill_all() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    let pids = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|e| e.into_inner()));
+    for pid in pids {
+        let pid = pid.to_string();
+        #[cfg(windows)]
+        let _ = command(Path::new("taskkill"))
+            .args(["/F", "/T", "/PID", &pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        #[cfg(not(windows))]
+        let _ = Command::new("kill")
+            .args(["-9", &pid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 pub(crate) fn command(program: &Path) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(program);
@@ -369,7 +410,6 @@ fn build_args(
 ) -> Vec<String> {
     let timeline = &job.timeline;
     let duration = timeline.duration();
-    let (cw, ch) = job.canvas;
     let (ow, oh) = output_size(job.canvas, s.height);
     let fps = format!("{:.3}", s.fps);
     let mut args: Vec<String> = [
@@ -431,7 +471,10 @@ fn build_args(
     let input_of = |c: &Clip| inputs.iter().position(|i| i.id == c.id).unwrap();
 
     let [r, g, b] = job.background;
-    let mut graph = format!("color=c=0x{r:02x}{g:02x}{b:02x}:s={cw}x{ch}:r={fps}:d={duration:.6},format=yuv420p[base0];");
+    // Layers are composed straight at the output size: placements scale
+    // with the canvas, and it saves compositing big frames then shrinking them.
+    let comp = (ow, oh);
+    let mut graph = format!("color=c=0x{r:02x}{g:02x}{b:02x}:s={ow}x{oh}:r={fps}:d={duration:.6},format=yuv420p[base0];");
     for (k, clip) in video.iter().enumerate() {
         let v = clip.media.video.as_ref().unwrap();
         let i = input_of(clip);
@@ -441,7 +484,7 @@ fn build_args(
         } else {
             (v.width, v.height)
         };
-        let p = tr.placement(src, job.canvas);
+        let p = tr.placement(src, comp);
         let [l, t, rr, bb] = tr.crop;
         let (vw, vh) = (even(p.visible[2]), even(p.visible[3]));
         let mut f = format!("[{i}:v:0]");
@@ -466,13 +509,20 @@ fn build_args(
                 (1.0 - t - bb).max(0.01)
             );
         }
-        f += &format!("scale={vw}:{vh}:flags=bicubic,setsar=1,fps={fps},format=yuva420p,");
+        // Opaque video layers skip the alpha plane, so overlay just copies them.
+        let alpha = clip.media.is_image()
+            || tr.opacity < 0.999
+            || clip.picture_fade_in > 0.0
+            || clip.picture_fade_out > 0.0
+            || clip.xfade > 0.0;
+        let pix = if alpha { "yuva420p" } else { "yuv420p" };
+        f += &format!("scale={vw}:{vh}:flags=bicubic,setsar=1,fps={fps},format={pix},");
         // Colour: temperature as red/blue gains, then eq (works on yuva420p,
         // so text and PNG transparency survive).
         let c = &clip.color;
         if c.temperature.abs() > 1e-4 {
             let (gr, gb) = c.temperature_gains();
-            f += &format!("colorchannelmixer=rr={gr:.4}:bb={gb:.4},format=yuva420p,");
+            f += &format!("colorchannelmixer=rr={gr:.4}:bb={gb:.4},format={pix},");
         }
         if c.brightness.abs() > 1e-4
             || (c.contrast - 1.0).abs() > 1e-4
@@ -514,7 +564,7 @@ fn build_args(
     if s.format == Format::Gif {
         // One palette for the whole clip, built from the frames that change.
         graph += &format!(
-            "[base{last}]scale={ow}:{oh}:flags=lanczos,setsar=1,fps={fps},split[g0][g1];\
+            "[base{last}]setsar=1,fps={fps},split[g0][g1];\
              [g0]palettegen=stats_mode=diff[pal];\
              [g1][pal]paletteuse=dither=sierra2_4a:diff_mode=rectangle[vout]"
         );
@@ -537,9 +587,7 @@ fn build_args(
         ]);
         return args;
     }
-    graph += &format!(
-        "[base{last}]scale={ow}:{oh}:flags=bicubic,setsar=1,fps={fps},format=yuv420p[vout]"
-    );
+    graph += &format!("[base{last}]setsar=1,fps={fps},format=yuv420p[vout]");
 
     if pass != 1 {
         let mut labels = String::new();
@@ -895,6 +943,8 @@ fn run_pass(
         .map_err(|e| format!("Could not start FFmpeg: {e}"))?;
     let stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
+    let pid = child.id();
+    track(pid);
     *child_slot.lock().unwrap() = Some(child);
 
     let err_thread = std::thread::spawn(move || {
@@ -942,6 +992,7 @@ fn run_pass(
         finished.store(true, Ordering::SeqCst);
     });
     let status = child_slot.lock().unwrap().take().map(|mut c| c.wait());
+    untrack(pid);
     let stderr = err_thread.join().unwrap_or_default();
     match status {
         Some(Ok(st)) if st.success() => Ok(PassEnd::Done),
@@ -1210,6 +1261,20 @@ mod tests {
         !["version 4.", "version 5.", "version 6."]
             .iter()
             .any(|v| version.contains(v))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_all_stops_tracked_processes() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        track(child.id());
+        let started = std::time::Instant::now();
+        kill_all();
+        SHUTTING_DOWN.store(false, Ordering::SeqCst);
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        assert!(started.elapsed().as_secs() < 5);
+        assert!(RUNNING.lock().unwrap().is_empty());
     }
 
     #[test]

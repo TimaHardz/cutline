@@ -98,6 +98,8 @@ More polish based on feedback. Ideas are welcome (see below).
 ## Problems or ideas
 
 Open an [issue](../../issues) and describe what happened. A screenshot helps.
+If Cutline crashed, also attach `crash.log` from `%APPDATA%\Cutline` (paste that into the
+Explorer address bar).
 
 ## License
 

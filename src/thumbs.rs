@@ -84,7 +84,7 @@ impl Thumbnails {
         let (peak_tx, peak_done) = channel();
         std::thread::spawn(move || {
             while let Ok(media) = peak_rx.recv() {
-                let peaks = make_peaks(&media.path);
+                let peaks = cached_peaks(&media.path, media.duration_s);
                 if peak_tx.send((media.path.clone(), peaks)).is_err() {
                     return;
                 }
@@ -146,31 +146,107 @@ impl Thumbnails {
 }
 
 /// Decodes a file's audio at a low sample rate and keeps the loudest sample
-/// of each slice, scaled to a byte.
-pub fn make_peaks(path: &Path) -> Vec<u8> {
-    const RATE: u32 = 8000;
-    let per_peak = (RATE as f64 / crate::timeline::PEAKS_PER_SECOND) as usize;
-    let Ok(mut reader) = AudioReader::open(path, RATE) else {
-        return vec![];
+/// of each slice, scaled to a byte. Long files are split into pieces that
+/// decode in parallel, one per core.
+pub fn make_peaks(path: &Path, duration: f64) -> Vec<u8> {
+    let pieces = if duration > 120.0 {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(1, 8)
+    } else {
+        1
     };
-    let mut peaks = Vec::new();
-    let mut current = 0f32;
-    let mut count = 0usize;
-    while let Some((_, samples)) = reader.next_chunk() {
-        for frame in samples.chunks_exact(2) {
-            current = current.max(frame[0].abs()).max(frame[1].abs());
-            count += 1;
-            if count == per_peak {
-                peaks.push((current.min(1.0) * 255.0) as u8);
-                current = 0.0;
-                count = 0;
-            }
+    let len = duration / pieces as f64;
+    let parts: Vec<(usize, Vec<u8>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..pieces)
+            .map(|k| {
+                let t0 = k as f64 * len;
+                let t1 = if k + 1 == pieces {
+                    f64::INFINITY
+                } else {
+                    t0 + len
+                };
+                scope.spawn(move || peaks_between(path, t0, t1))
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let mut out: Vec<u8> = Vec::new();
+    for (base, part) in parts {
+        if out.len() < base + part.len() {
+            out.resize(base + part.len(), 0);
+        }
+        for (o, p) in out[base..].iter_mut().zip(part) {
+            *o = (*o).max(p);
         }
     }
-    if count > 0 {
-        peaks.push((current.min(1.0) * 255.0) as u8);
+    out
+}
+
+/// Waveforms are saved next to the proxies, so reopening a long recording
+/// doesn't decode all of its audio again.
+fn cached_peaks(path: &Path, duration: f64) -> Vec<u8> {
+    let file = crate::proxy::proxy_dir().map(|d| {
+        d.with_file_name("waveforms")
+            .join(format!("{}.peaks", crate::proxy::file_key(path)))
+    });
+    if let Some(bytes) = file.as_ref().and_then(|f| std::fs::read(f).ok()) {
+        return bytes;
+    }
+    let peaks = make_peaks(path, duration);
+    if let Some(f) = &file {
+        if !peaks.is_empty() {
+            let _ = std::fs::create_dir_all(f.parent().unwrap());
+            let _ = std::fs::write(f, &peaks);
+        }
     }
     peaks
+}
+
+/// Peaks for source times `t0..t1`: (index of the first peak, peaks).
+fn peaks_between(path: &Path, t0: f64, t1: f64) -> (usize, Vec<u8>) {
+    const RATE: u32 = 8000;
+    let pps = crate::timeline::PEAKS_PER_SECOND;
+    let first = (t0 * pps).floor() as usize;
+    let end = if t1.is_finite() {
+        (t1 * pps).floor() as usize
+    } else {
+        usize::MAX
+    };
+    let Ok(mut reader) = AudioReader::open(path, RATE) else {
+        return (first, vec![]);
+    };
+    if t0 > 0.0 {
+        reader.seek(t0);
+    }
+    let mut peaks: Vec<f32> = Vec::new();
+    while let Some((t, samples)) = reader.next_chunk() {
+        if t >= t1 {
+            break;
+        }
+        for (i, frame) in samples.chunks_exact(2).enumerate() {
+            let idx = ((t + i as f64 / RATE as f64) * pps).floor();
+            if idx < 0.0 {
+                continue;
+            }
+            let idx = idx as usize;
+            if idx < first || idx >= end {
+                continue;
+            }
+            let k = idx - first;
+            if peaks.len() <= k {
+                peaks.resize(k + 1, 0.0);
+            }
+            peaks[k] = peaks[k].max(frame[0].abs()).max(frame[1].abs());
+        }
+    }
+    let bytes = peaks.iter().map(|p| (p.min(1.0) * 255.0) as u8).collect();
+    (first, bytes)
+}
+
+#[cfg(test)]
+pub fn bench_strip(media: &MediaInfo) -> usize {
+    make_strip(media).len()
 }
 
 fn make_strip(media: &MediaInfo) -> Vec<(f64, RgbaFrame)> {

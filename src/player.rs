@@ -27,15 +27,23 @@ struct ClockState {
 
 /// Wall-clock playhead shared by the UI, video and audio threads.
 #[derive(Clone)]
-pub struct Clock(Arc<Mutex<ClockState>>);
+pub struct Clock(Arc<Mutex<ClockState>>, Arc<std::sync::atomic::AtomicBool>);
 
 impl Clock {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(ClockState {
-            playing: false,
-            base: 0.0,
-            since: Instant::now(),
-        })))
+        Self(
+            Arc::new(Mutex::new(ClockState {
+                playing: false,
+                base: 0.0,
+                since: Instant::now(),
+            })),
+            Default::default(),
+        )
+    }
+
+    /// True while the playhead is being dragged.
+    pub fn scrubbing(&self) -> bool {
+        self.1.load(Ordering::Relaxed)
     }
 
     pub fn now(&self) -> f64 {
@@ -112,14 +120,32 @@ impl Player {
             let (clock, frame) = (clock.clone(), frame.clone());
             std::thread::Builder::new()
                 .name("preview-video".into())
-                .spawn(move || video_thread(video_rx, clock, frame, repaint))
+                .spawn(move || {
+                    // A panic while decoding a bad frame shouldn't freeze the
+                    // preview for the rest of the session: start over.
+                    while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        video_thread(&video_rx, clock.clone(), frame.clone(), repaint.clone())
+                    }))
+                    .is_err()
+                    {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                })
                 .expect("spawn video thread");
         }
         {
             let (clock, generation) = (clock.clone(), generation.clone());
             std::thread::Builder::new()
                 .name("preview-audio".into())
-                .spawn(move || audio_thread(audio_rx, clock, generation))
+                .spawn(move || {
+                    while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        audio_thread(&audio_rx, clock.clone(), generation.clone())
+                    }))
+                    .is_err()
+                    {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                })
                 .expect("spawn audio thread");
         }
         Self {
@@ -144,6 +170,14 @@ impl Player {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let _ = self.video_tx.send(Cmd::Scene(self.scene.clone()));
         let _ = self.audio_tx.send(Cmd::Scene(self.scene.clone()));
+    }
+
+    /// While scrubbing, the preview shows the nearest frame it can decode
+    /// quickly; when scrubbing stops it settles on the exact frame.
+    pub fn set_scrubbing(&self, on: bool) {
+        if self.clock.1.swap(on, Ordering::Relaxed) != on {
+            self.wake();
+        }
     }
 
     fn wake(&self) {
@@ -205,7 +239,7 @@ struct Layer {
 }
 
 fn video_thread(
-    rx: Receiver<Cmd>,
+    rx: &Receiver<Cmd>,
     clock: Clock,
     out: Arc<Mutex<Option<Frame>>>,
     repaint: egui::Context,
@@ -288,7 +322,14 @@ fn video_thread(
                     }
                 }
             };
-            if !layer.reader.goto(clip.src_at(t)) {
+            let found = if clock.scrubbing() {
+                layer
+                    .reader
+                    .goto_fast(clip.src_at(t), Duration::from_millis(40))
+            } else {
+                layer.reader.goto(clip.src_at(t))
+            };
+            if !found {
                 continue;
             }
             let ft = layer.reader.current_time().unwrap_or(0.0);
@@ -605,7 +646,7 @@ impl Source {
     }
 }
 
-fn audio_thread(rx: Receiver<Cmd>, clock: Clock, generation: Arc<AtomicU64>) {
+fn audio_thread(rx: &Receiver<Cmd>, clock: Clock, generation: Arc<AtomicU64>) {
     let ring: Ring = Arc::new(Mutex::new(VecDeque::new()));
     // The output stream must live on this thread (it is not Send on every OS).
     let Some((_stream, rate)) = open_output(ring.clone()) else {

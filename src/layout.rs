@@ -1713,16 +1713,20 @@ impl CutlineApp {
                 self.delete_selected();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // The first clip added (often a long recording) is shown whole.
+                let first_clip = self.timeline_was_empty && !self.timeline.is_empty();
+                self.timeline_was_empty = self.timeline.is_empty();
                 if ui
                     .button("Fit")
                     .on_hover_text("Show the whole timeline")
                     .clicked()
+                    || first_clip
                 {
                     let width = ui.ctx().content_rect().width() - 60.0;
                     self.view.fit(self.timeline.duration(), width);
                 }
                 ui.add(
-                    egui::Slider::new(&mut self.view.zoom, 0.5..=600.0)
+                    egui::Slider::new(&mut self.view.zoom, crate::timeline::MIN_ZOOM..=600.0)
                         .logarithmic(true)
                         .show_value(false)
                         .trailing_fill(true),

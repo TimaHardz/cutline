@@ -21,7 +21,41 @@ mod updater;
 /// The app logo, also used for the window and taskbar icon.
 pub const LOGO_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
+/// Writes panics to crash.log (next to the autosave), so a crash can be
+/// reported with the place it happened.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(path) = project::autosave_path().map(|p| p.with_file_name("crash.log")) {
+            use std::io::Write;
+            let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
+            // Keep the log small: start over once it passes 256 KB.
+            let append = std::fs::metadata(&path).is_ok_and(|m| m.len() < 256 * 1024);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(append)
+                .write(true)
+                .truncate(!append)
+                .open(&path)
+            {
+                let when = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let thread = std::thread::current();
+                let _ = writeln!(
+                    f,
+                    "[{when}] Cutline v{} thread '{}': {info}",
+                    env!("CARGO_PKG_VERSION"),
+                    thread.name().unwrap_or("?")
+                );
+            }
+        }
+        default(info);
+    }));
+}
+
 fn main() -> eframe::Result<()> {
+    log_panics();
     updater::cleanup_old_files();
     if let Err(e) = ffmpeg_next::init() {
         eprintln!("FFmpeg failed to start: {e}");
