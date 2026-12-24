@@ -466,7 +466,16 @@ fn build_args(
         } else {
             clip.path().clone()
         };
-        args.extend(["-i".into(), path.to_string_lossy().into_owned()]);
+        // Stamp each input with its timeline position. The filters reset
+        // timestamps anyway, but FFmpeg 7+'s scheduler paces inputs by them:
+        // without this, clips that start later than t=0 could make an export
+        // with sound hang for good (about one run in three with FFmpeg 9.1).
+        args.extend([
+            "-itsoffset".into(),
+            format!("{:.6}", clip.start),
+            "-i".into(),
+            path.to_string_lossy().into_owned(),
+        ]);
     }
     let input_of = |c: &Clip| inputs.iter().position(|i| i.id == c.id).unwrap();
 
@@ -595,7 +604,7 @@ fn build_args(
             let i = input_of(clip);
             let delay = (clip.start * 1000.0).round() as i64;
             let mut f = format!(
-                "[{i}:a:0]aresample=48000:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo{},apad,atrim=duration={:.6},volume={:.4}",
+                "[{i}:a:0]asetpts=PTS-STARTPTS,aresample=48000:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo{},apad,atrim=duration={:.6},volume={:.4}",
                 atempo(clip.speed),
                 clip.duration(),
                 clip.volume
@@ -881,7 +890,11 @@ fn run(
                 child_slot,
             )? {
                 PassEnd::Done => break,
-                PassEnd::Stalled if attempt == 0 => attempt += 1,
+                PassEnd::Stalled if attempt == 0 => {
+                    #[cfg(test)]
+                    eprintln!("STALLED pass {pass}: {}", LAST_ARGS.lock().unwrap());
+                    attempt += 1
+                }
                 PassEnd::Stalled => {
                     return Err(
                         "FFmpeg stopped making progress. Try again, or pick another encoder."
