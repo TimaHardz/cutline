@@ -842,7 +842,11 @@ impl TimelineView {
 
             let hit = flag.intersect(area);
             let resp = ui
-                .interact(hit, ui.scope_id().with(("marker", m.id)), Sense::click_and_drag())
+                .interact(
+                    hit,
+                    ui.scope_id().with(("marker", m.id)),
+                    Sense::click_and_drag(),
+                )
                 .on_hover_cursor(CursorIcon::PointingHand);
             if resp.drag_started() {
                 history.record(timeline);
