@@ -31,6 +31,9 @@ videos are never touched.
   Edges snap to other clips and the playhead.
 - Select several files or clips by dragging a box around them, or with Ctrl/Shift-click.
   Drag any selected clip to move the whole selection together.
+- Markers: click Marker (or press M) to mark the moment at the playhead and type a note, like
+  "somebody laughing". Notes show on the timeline. Click a marker to jump to it and edit its
+  note, or drag it to move it. Markers stay with their moment when you cut the video.
 - Hide, mute or lock each track.
 - Unlimited undo and redo.
 
@@ -81,6 +84,7 @@ videos are never touched.
 | Delete | Delete selected clips |
 | Ctrl+D | Detach audio |
 | T | Add text |
+| M | Add a marker with a note |
 | I / O | Mark in / out (Alt+X clears them) |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+S / Ctrl+Shift+S | Save / save as |

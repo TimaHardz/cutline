@@ -267,6 +267,21 @@ impl CutlineApp {
         self.sync_scene();
     }
 
+    /// Marks the moment at the playhead and opens its note for typing.
+    pub(crate) fn add_marker(&mut self) {
+        if self.timeline.is_empty() {
+            return;
+        }
+        self.commit_edit();
+        let before = self.timeline.clone();
+        let t = self.player.time().min(self.timeline.duration());
+        let (id, new) = self.timeline.add_marker(t, 0.5 / self.fps());
+        if new {
+            self.history.record(&before);
+        }
+        self.view.edit_marker(id);
+    }
+
     fn ensure_canvas(&mut self) {
         if self.canvas.is_some() {
             return;
@@ -454,6 +469,8 @@ impl CutlineApp {
 
     pub(crate) fn scene(&self) -> Scene {
         let mut timeline = self.timeline.clone();
+        // Typing a note must not make the player redraw or restart sound.
+        timeline.markers.clear();
         // While cropping, show the whole frame so the crop box can grow back out.
         if let Some(c) = self
             .crop_mode
@@ -720,6 +737,11 @@ impl CutlineApp {
                     }
                 }
                 A::AddText => self.add_text(),
+                A::AddMarker => {
+                    self.add_marker();
+                    // The key's own letter must not land in the note.
+                    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
+                }
                 A::MarkIn => {
                     self.view.mark_in = Some(t);
                     if self.view.mark_out.is_some_and(|o| o <= t) {

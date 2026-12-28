@@ -58,6 +58,10 @@ pub fn accent() -> Color32 {
 pub fn bg(n: i32) -> Color32 {
     hsl(MAIN_H, MAIN_S / PHI.powi(3), MAIN_L / PHI.powi(n))
 }
+/// Timeline markers: a violet that stands apart from clips and the playhead.
+pub fn marker() -> Color32 {
+    Color32::from_rgb(0xB7, 0x9C, 0xF7)
+}
 pub fn danger() -> Color32 {
     Color32::from_rgb(232, 86, 86)
 }

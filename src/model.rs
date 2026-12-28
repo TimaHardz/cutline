@@ -445,11 +445,28 @@ pub struct ClipRef {
     pub clip: usize,
 }
 
+/// A marked moment on the timeline, with an optional note.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub id: u64,
+    /// Timeline time.
+    pub t: f64,
+    #[serde(default)]
+    pub note: String,
+    /// The clip the marker sits on and the source time it points at, so it
+    /// stays with its moment when edits shift the clip.
+    #[serde(default)]
+    pub anchor: Option<(u64, f64)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Timeline {
     /// Index 0 is the main (magnetic) track; higher tracks draw on top.
     pub video: Vec<Track>,
     pub audio: Vec<Track>,
+    /// In no particular order.
+    #[serde(default)]
+    pub markers: Vec<Marker>,
 }
 
 impl Default for Timeline {
@@ -457,6 +474,7 @@ impl Default for Timeline {
         Self {
             video: vec![Track::new(TrackKind::Video)],
             audio: vec![Track::new(TrackKind::Audio)],
+            markers: Vec::new(),
         }
     }
 }
@@ -555,6 +573,63 @@ impl Timeline {
             t.clear_xfades();
         }
         self.video[0].compact();
+        self.follow_clips();
+    }
+
+    /// Moves markers along with the clips they sit on. A marker whose moment
+    /// was trimmed off waits at the clip's edge, and returns if the trim is
+    /// undone by dragging back.
+    fn follow_clips(&mut self) {
+        let mut markers = std::mem::take(&mut self.markers);
+        for m in &mut markers {
+            let clip = m
+                .anchor
+                .and_then(|(id, src)| Some((self.get(self.find(id)?)?, src)));
+            if let Some((c, src)) = clip {
+                let src = src.clamp(c.src_in, c.src_out);
+                m.t = c.start + (src - c.src_in) / c.speed;
+            }
+        }
+        self.markers = markers;
+    }
+
+    /// What a marker at `t` should follow: the main track's clip there, or
+    /// failing that any other clip.
+    fn anchor_at(&self, t: f64) -> Option<(u64, f64)> {
+        let at = |c: &&Clip| c.contains(t);
+        self.all_clips()
+            .find(at)
+            // Clips don't contain their own end, so check that last.
+            .or_else(|| self.all_clips().find(|c| (c.end() - t).abs() < 1e-6))
+            .map(|c| (c.id, c.src_at(t)))
+    }
+
+    /// Adds an empty marker at `t`, or finds the one already there (within
+    /// `min_gap`). Returns its id and whether it is new.
+    pub fn add_marker(&mut self, t: f64, min_gap: f64) -> (u64, bool) {
+        if let Some(m) = self.markers.iter().find(|m| (m.t - t).abs() < min_gap) {
+            return (m.id, false);
+        }
+        let id = new_id();
+        self.markers.push(Marker {
+            id,
+            t,
+            note: String::new(),
+            anchor: self.anchor_at(t),
+        });
+        (id, true)
+    }
+
+    pub fn move_marker(&mut self, id: u64, t: f64) {
+        let anchor = self.anchor_at(t);
+        if let Some(m) = self.markers.iter_mut().find(|m| m.id == id) {
+            m.t = t;
+            m.anchor = anchor;
+        }
+    }
+
+    pub fn remove_marker(&mut self, id: u64) {
+        self.markers.retain(|m| m.id != id);
     }
 
     /// Visible video layers at time `t`, bottom to top.
@@ -742,9 +817,11 @@ impl Timeline {
         if !clip.contains(t) || t - clip.start < min_len || clip.end() - t < min_len {
             return false;
         }
+        let left_id = clip.id;
         let mut right = clip.clone();
         right.id = new_id();
         right.src_in = clip.src_at(t);
+        let (right_id, cut) = (right.id, right.src_in);
         right.start = t;
         right.fade_in = 0.0;
         right.picture_fade_in = 0.0;
@@ -756,6 +833,13 @@ impl Timeline {
         self.tracks_mut(r.kind)[r.track]
             .clips
             .insert(r.clip + 1, right);
+        for m in &mut self.markers {
+            if let Some((id, src)) = &mut m.anchor {
+                if *id == left_id && *src >= cut {
+                    *id = right_id;
+                }
+            }
+        }
         self.normalize();
         true
     }
@@ -797,13 +881,24 @@ impl Timeline {
         self.normalize();
     }
 
+    /// Markers on the clip are kept, so no note is lost. On the main track
+    /// they move to where the gap closed.
     pub fn remove(&mut self, r: ClipRef) {
-        if let Some(t) = self.tracks_mut(r.kind).get_mut(r.track) {
-            if r.clip < t.clips.len() {
-                t.clips.remove(r.clip);
-            }
-        }
+        let Some(gone) = self.get(r).cloned() else {
+            return;
+        };
+        self.tracks_mut(r.kind)[r.track].clips.remove(r.clip);
         self.normalize();
+        let orphans: Vec<(u64, f64)> = self
+            .markers
+            .iter()
+            .filter(|m| m.anchor.is_some_and(|(id, _)| id == gone.id))
+            .map(|m| (m.id, m.t))
+            .collect();
+        for (id, t) in orphans {
+            let main = Self::is_main(r.kind, r.track);
+            self.move_marker(id, if main { gone.start } else { t });
+        }
         self.drop_empty_tracks();
     }
 
@@ -1137,6 +1232,43 @@ mod tests {
         assert_eq!(o.clip_count(), 1);
         assert_eq!(o.video[0].clips[0].start, 0.0);
         assert!((tl.only(&[a]).duration() - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn markers_stay_with_their_moment() {
+        let mut t = Timeline::default();
+        t.append(video("a", 100.0));
+        t.append(video("b", 50.0));
+        let (m, new) = t.add_marker(70.0, 0.02);
+        assert!(new);
+        // Pressing again on the same spot finds the same marker.
+        assert_eq!(t.add_marker(70.01, 0.02), (m, false));
+        let at = |t: &Timeline| t.markers.iter().find(|x| x.id == m).unwrap().t;
+        // Cut out 10..30: the moment is now 20 s earlier.
+        assert!(t.split(main_ref(0), 10.0, 0.01));
+        assert!(t.split(main_ref(1), 30.0, 0.01));
+        assert_eq!(at(&t), 70.0);
+        t.remove(main_ref(1));
+        assert_eq!(at(&t), 50.0);
+        // Double speed on the marked clip (10..80, marker 40 s in).
+        t.set_speed(main_ref(1), 2.0);
+        assert_eq!(at(&t), 30.0);
+        t.set_speed(main_ref(1), 1.0);
+        // Trimmed off: waits at the edge, and comes back.
+        t.trim_end(main_ref(1), 50.0, 0.01);
+        assert_eq!(at(&t), 30.0);
+        t.trim_end(main_ref(1), 100.0, 0.01);
+        assert_eq!(at(&t), 50.0);
+        // Reordering the clip carries the marker along.
+        t.move_clip(main_ref(1), 0, 0.0).unwrap();
+        assert_eq!(at(&t), 40.0);
+        // Deleting the clip keeps the marker where the gap closed.
+        t.remove(main_ref(0));
+        assert_eq!(at(&t), 0.0);
+        t.move_marker(m, 12.0);
+        assert_eq!(at(&t), 12.0);
+        t.remove_marker(m);
+        assert!(t.markers.is_empty());
     }
 
     #[test]
