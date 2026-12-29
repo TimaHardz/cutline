@@ -1024,6 +1024,10 @@ mod tests {
     use super::*;
     use crate::probe;
 
+    /// `kill_all` stops every tracked FFmpeg, so its test must not overlap the
+    /// tests that export: they share this lock, it takes it alone.
+    static EXPORTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     #[test]
     fn size_formula_matches_spec_example() {
         // 60 s at 8 Mbps + 192 kbps = 61.44 MB before overhead.
@@ -1056,6 +1060,7 @@ mod tests {
     /// Real end-to-end export with the system ffmpeg, checking the size prediction.
     #[test]
     fn exports_two_cuts_within_size_estimate() {
+        let _shared = EXPORTS.read().unwrap_or_else(|e| e.into_inner());
         // If a stage hangs (seen on Windows CI), say which one instead of
         // stalling the whole run.
         static STAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1279,6 +1284,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn kill_all_stops_tracked_processes() {
+        let _alone = EXPORTS.write().unwrap_or_else(|e| e.into_inner());
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         track(child.id());
         let started = std::time::Instant::now();
@@ -1307,6 +1313,7 @@ mod tests {
     /// Text, colour, a cross-fade and picture fades, end to end.
     #[test]
     fn exports_text_colour_and_crossfade() {
+        let _shared = EXPORTS.read().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("cutline-look-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("src.mp4");
@@ -1419,6 +1426,7 @@ mod tests {
     /// lands exactly where its frame says.
     #[test]
     fn exports_stretched_frames_in_place() {
+        let _shared = EXPORTS.read().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("cutline-frame-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let white = dir.join("white.png");
