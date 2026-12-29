@@ -4,6 +4,8 @@
 //! another track of the same kind, or above the top row for a new track);
 //! drag a clip edge to trim; drag on the ruler or empty space to scrub; drop
 //! files from the media bin onto a row. Edges snap to other clips and the playhead.
+//! Marker flags sit under the ruler: click one to go there and edit its note,
+//! drag it to move it.
 
 use std::sync::Arc;
 
@@ -15,6 +17,10 @@ use crate::theme;
 use crate::thumbs::Thumbnails;
 
 const RULER_H: f32 = 24.0;
+/// Marker flags, in the space between the ruler and the first track.
+const FLAG_H: f32 = 15.0;
+const FLAG_MIN_W: f32 = 10.0;
+const FLAG_MAX_W: f32 = 180.0;
 const VIDEO_H: f32 = 58.0;
 const AUDIO_H: f32 = 40.0;
 const ROW_GAP: f32 = 4.0;
@@ -78,6 +84,12 @@ pub struct TimelineView {
     pub mark_out: Option<f64>,
     drag: Option<Drag>,
     context_clip: Option<u64>,
+    /// Marker whose note is open for editing.
+    marker_open: Option<u64>,
+    /// It was opened since the note box was last drawn.
+    marker_opened_now: bool,
+    /// Top of its flag on screen.
+    marker_pos: Option<Pos2>,
 }
 
 impl Default for TimelineView {
@@ -91,6 +103,9 @@ impl Default for TimelineView {
             mark_out: None,
             drag: None,
             context_clip: None,
+            marker_open: None,
+            marker_opened_now: false,
+            marker_pos: None,
         }
     }
 }
@@ -124,6 +139,23 @@ impl TimelineView {
     pub fn select(&mut self, id: Option<u64>) {
         self.selected = id;
         self.group.clear();
+    }
+
+    pub fn edit_marker(&mut self, id: u64) {
+        self.marker_open = Some(id);
+        self.marker_opened_now = true;
+    }
+
+    pub fn close_marker(&mut self) {
+        self.marker_open = None;
+    }
+
+    /// The marker being edited, where its flag is, and whether it was opened
+    /// just now.
+    pub fn editing_marker(&mut self) -> Option<(u64, Pos2, bool)> {
+        let id = self.marker_open?;
+        let at = self.marker_pos?;
+        Some((id, at, std::mem::take(&mut self.marker_opened_now)))
     }
 
     /// The marked range, if both marks are set and in order.
@@ -172,6 +204,10 @@ impl TimelineView {
                 Some(self.group.remove(0))
             };
         }
+        let open = self.marker_open;
+        if open.is_some_and(|id| timeline.markers.iter().all(|m| m.id != id)) {
+            self.marker_open = None;
+        }
     }
 
     pub fn fit(&mut self, duration: f64, width: f32) {
@@ -202,7 +238,8 @@ impl TimelineView {
         let area = Rect::from_min_max(Pos2::new(rect.left() + HEADER_W, rect.top()), rect.max);
 
         // Zoom (Ctrl+wheel) around the pointer; scroll sideways with the wheel.
-        if resp.hovered() {
+        // (Not `hovered`: a marker flag under the pointer would block it.)
+        if resp.contains_pointer() {
             let (scroll, zoom_delta, pointer) =
                 ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
             if zoom_delta != 1.0 {
@@ -767,6 +804,10 @@ impl TimelineView {
             }
         }
 
+        if let Some(t) = self.show_markers(ui, &painter, area, timeline, history, playhead) {
+            out.seek = Some(t);
+        }
+
         // Playhead: a line with a rounded handle on the ruler.
         let x = x_of(playhead);
         if area.x_range().contains(x) {
@@ -790,6 +831,129 @@ impl TimelineView {
         }
         out.scrubbing = matches!(self.drag, Some(Drag::Scrub));
         out
+    }
+
+    /// Marker flags with their notes. Returns a time to seek to when one is
+    /// clicked.
+    fn show_markers(
+        &mut self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        area: Rect,
+        timeline: &mut Timeline,
+        history: &mut History,
+        playhead: f64,
+    ) -> Option<f64> {
+        let mut seek = None;
+        let painter = painter.with_clip_rect(area);
+        let color = theme::marker();
+        let top = area.top() + RULER_H + 1.0;
+        let x_of = |t: f64| area.left() + ((t - self.offset) as f32) * self.zoom;
+        let mut markers = timeline.markers.clone();
+        markers.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let mut open_pos = None;
+        let mut opened = None;
+        for (i, m) in markers.iter().enumerate() {
+            let x = x_of(m.t);
+            // The note is cut short where the next flag starts.
+            let next = markers.get(i + 1).map_or(f32::INFINITY, |n| x_of(n.t));
+            let room = (next - x - 1.0).clamp(FLAG_MIN_W, FLAG_MAX_W);
+            if self.marker_open == Some(m.id) {
+                open_pos = Some(Pos2::new(
+                    x.clamp(area.left(), area.right()),
+                    area.top() - 2.0,
+                ));
+            }
+            if x > area.right() || x + room < area.left() {
+                continue;
+            }
+            let mut flag = Rect::from_min_size(Pos2::new(x, top), Vec2::new(FLAG_MIN_W, FLAG_H));
+            let mut text = None;
+            if !m.note.is_empty() && room > 24.0 {
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    m.note.clone(),
+                    FontId::proportional(10.5),
+                    Color32::from_gray(20),
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(room - 10.0);
+                let galley = painter.layout_job(job);
+                flag.set_width(galley.size().x + 10.0);
+                text = Some(galley);
+            }
+
+            let hit = flag.intersect(area);
+            let resp = ui
+                .interact(
+                    hit,
+                    ui.scope_id().with(("marker", m.id)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if resp.drag_started() {
+                history.record(timeline);
+            }
+            if resp.dragged() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    // Keep the flag under the point where it was grabbed.
+                    let grab = ui
+                        .input(|i| i.pointer.press_origin())
+                        .map_or(0.0, |o| o.x - resp.rect.left());
+                    let id = resp.id.with("grab");
+                    let grab = if resp.drag_started() {
+                        ui.data_mut(|d| d.insert_temp(id, grab));
+                        grab
+                    } else {
+                        ui.data(|d| d.get_temp(id)).unwrap_or(0.0)
+                    };
+                    let t = self.offset + ((p.x - grab - area.left()) / self.zoom) as f64;
+                    let t = snap(t, &timeline.edges(None), playhead, self.zoom).unwrap_or(t);
+                    timeline.move_marker(m.id, t.clamp(0.0, timeline.duration()));
+                }
+            }
+            if resp.clicked() {
+                seek = Some(m.t);
+                opened = Some(m.id);
+            }
+
+            let active = resp.hovered() || resp.dragged() || self.marker_open == Some(m.id);
+            let fill = if active {
+                color
+            } else {
+                color.gamma_multiply(0.85)
+            };
+            painter.vline(
+                x,
+                top..=area.bottom(),
+                Stroke::new(1.0, color.gamma_multiply(if active { 0.9 } else { 0.45 })),
+            );
+            let round = egui::CornerRadius {
+                nw: 0,
+                ne: 4,
+                sw: 0,
+                se: 4,
+            };
+            painter.rect_filled(flag, round, fill);
+            if let Some(g) = text {
+                let y = flag.center().y - g.size().y / 2.0;
+                painter.galley(Pos2::new(x + 5.0, y), g, Color32::from_gray(20));
+            }
+            if !resp.dragged() && self.marker_open != Some(m.id) {
+                let time = crate::probe::format_duration(m.t);
+                resp.on_hover_text(if m.note.is_empty() {
+                    time
+                } else {
+                    format!("{time}  {}", m.note)
+                });
+            }
+        }
+        self.marker_pos = open_pos;
+        if let Some(id) = opened {
+            self.edit_marker(id);
+            // The note box appears once the flag's place is known, next frame.
+            self.marker_pos = None;
+            ui.ctx().request_repaint();
+        }
+        seek
     }
 
     fn track_header(

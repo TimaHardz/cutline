@@ -124,6 +124,7 @@ enum Icon {
     Scissors,
     Undo,
     Redo,
+    Marker,
 }
 
 fn paint_icon(p: &egui::Painter, c: egui::Pos2, icon: Icon, s: f32, color: Color32) {
@@ -179,6 +180,18 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, icon: Icon, s: f32, color: Color
                 ],
                 line,
             );
+        }
+        Icon::Marker => {
+            // A flag on a pole.
+            let pole = Stroke::new((s * 0.12).max(1.4), color);
+            let x = c.x - s * 0.34;
+            p.line_segment([pos2(x, c.y - s * 0.5), pos2(x, c.y + s * 0.5)], pole);
+            let flag = vec![
+                pos2(x, c.y - s * 0.48),
+                pos2(c.x + s * 0.48, c.y - s * 0.16),
+                pos2(x, c.y + s * 0.16),
+            ];
+            p.add(PathShape::convex_polygon(flag, color, Stroke::NONE));
         }
         Icon::Undo | Icon::Redo => {
             let dir = if matches!(icon, Icon::Redo) {
@@ -1469,6 +1482,7 @@ impl CutlineApp {
                     (first(Action::Delete), "Delete clip"),
                     (first(Action::Detach), "Detach audio"),
                     (first(Action::AddText), "Add text"),
+                    (first(Action::AddMarker), "Add marker"),
                     (
                         pair(Action::FrameBack, Action::FrameForward),
                         "Step one frame",
@@ -2006,6 +2020,18 @@ impl CutlineApp {
                 // The first clip added (often a long recording) is shown whole.
                 let first_clip = self.timeline_was_empty && !self.timeline.is_empty();
                 self.timeline_was_empty = self.timeline.is_empty();
+                let key = self.shortcuts.text(crate::shortcuts::Action::AddMarker);
+                let hint = if key.is_empty() {
+                    "Mark this moment and add a note".to_string()
+                } else {
+                    format!("Mark this moment and add a note ({key})")
+                };
+                let marker = ui.add_enabled_ui(!self.timeline.is_empty(), |ui| {
+                    tool_button(ui, Icon::Marker, "Marker", &hint)
+                });
+                if marker.inner.clicked() {
+                    self.add_marker();
+                }
                 if ui
                     .button("Fit")
                     .on_hover_text("Show the whole timeline")
@@ -2041,6 +2067,58 @@ impl CutlineApp {
             &self.thumbs,
         );
         self.handle_timeline_output(out);
+        self.marker_popup(ui.ctx());
+    }
+
+    /// The note of the marker being edited, in a small box above its flag.
+    fn marker_popup(&mut self, ctx: &egui::Context) {
+        let Some((id, at, opened)) = self.view.editing_marker() else {
+            return;
+        };
+        let before = self.timeline.clone();
+        let Some(marker) = self.timeline.markers.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        let mut close = false;
+        let mut delete = false;
+        let area = egui::Area::new(egui::Id::unique("marker_note"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(at)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(probe::format_duration(marker.t))
+                                .strong()
+                                .color(theme::marker()),
+                        );
+                        let note = ui.add(
+                            egui::TextEdit::singleline(&mut marker.note)
+                                .id_salt(("marker_note", id))
+                                .desired_width(220.0)
+                                .hint_text("Add a note"),
+                        );
+                        if opened {
+                            note.request_focus();
+                        }
+                        // Enter and Esc both leave the text box.
+                        close = note.lost_focus()
+                            && ui.input(|i| {
+                                i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)
+                            });
+                        delete = ui.button("🗑").on_hover_text("Delete this marker").clicked();
+                    });
+                });
+            });
+        if delete {
+            self.timeline.remove_marker(id);
+        }
+        if delete || close || (!opened && area.response.clicked_elsewhere()) {
+            self.view.close_marker();
+        }
+        self.track_edit(before);
     }
 
     pub(crate) fn handle_drops(&mut self, ctx: &egui::Context) {

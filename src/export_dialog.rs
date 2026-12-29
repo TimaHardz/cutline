@@ -325,14 +325,17 @@ impl ExportDialog {
 impl CutlineApp {
     /// The part of the timeline the export covers.
     fn export_timeline(&self, range: Range) -> crate::model::Timeline {
-        match range {
+        let mut timeline = match range {
             Range::All => self.timeline.clone(),
             Range::Marks => match self.view.marks() {
                 Some((a, b)) => self.timeline.slice(a, b),
                 None => self.timeline.clone(),
             },
             Range::Selection => self.timeline.only(&self.view.all_selected()),
-        }
+        };
+        // Markers are notes for editing; they don't affect the video.
+        timeline.markers.clear();
+        timeline
     }
 
     fn export_canvas(&self) -> Canvas {

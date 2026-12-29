@@ -240,6 +240,9 @@ fn attach(loaded: &mut Loaded) {
             }),
         };
     }
+    for m in &loaded.file.timeline.markers {
+        max_id = max_id.max(m.id);
+    }
     bump_ids_past(max_id);
 }
 
@@ -293,6 +296,8 @@ mod tests {
         });
         let mut timeline = Timeline::default();
         let id = timeline.append(media.clone());
+        let (marker, _) = timeline.add_marker(0.5, 0.01);
+        timeline.markers[0].note = "somebody laughing".into();
         let canvas = Some(Canvas {
             width: 1920,
             height: 1080,
@@ -305,6 +310,12 @@ mod tests {
         let read = ProjectFile::read(&path).unwrap();
         assert_eq!(read.canvas, canvas);
         assert_eq!(read.background, [10, 20, 30]);
+        assert_eq!(read.timeline.markers, timeline.markers);
+        // Projects from before markers existed still open.
+        let mut old = serde_json::to_value(&read).unwrap();
+        old["timeline"].as_object_mut().unwrap().remove("markers");
+        let old: ProjectFile = serde_json::from_value(old).unwrap();
+        assert!(old.timeline.markers.is_empty());
         let mut loaded = load(read);
         assert_eq!(loaded.missing, vec![gone]);
         assert_eq!(relink(&mut loaded, &dir), 1);
@@ -314,7 +325,7 @@ mod tests {
         assert_eq!(clip.path, wav);
         assert!(clip.media.audio.is_some());
         // Ids from the file are never reused.
-        assert!(crate::model::new_id() > id);
+        assert!(crate::model::new_id() > id.max(marker));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
