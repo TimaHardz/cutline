@@ -382,7 +382,11 @@ pub fn progress_button(
 // 6. Origin-aware menu: grows out of the button that opened it.
 
 /// A button that opens a dropdown which scales up from the button itself.
-pub fn menu_button(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui) -> bool) {
+pub fn menu_button(
+    ui: &mut Ui,
+    label: &str,
+    add_contents: impl FnOnce(&mut Ui) -> bool,
+) -> Response {
     let button = ui.button(label);
     let id = button.id.with("origin_menu");
     let mut open: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false);
@@ -392,7 +396,7 @@ pub fn menu_button(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui) 
     let t = ui.ctx().animate_bool_with_time(id.with("anim"), open, 0.18);
     if t <= 0.0 {
         ui.data_mut(|d| d.insert_temp(id, open));
-        return;
+        return button;
     }
     let origin: Pos2 = button.rect.left_bottom() + vec2(0.0, 4.0);
     let area = egui::Area::new(id.with("area"))
@@ -432,6 +436,7 @@ pub fn menu_button(ui: &mut Ui, label: &str, add_contents: impl FnOnce(&mut Ui) 
     if t < 1.0 {
         ui.ctx().request_repaint();
     }
+    button
 }
 
 #[cfg(test)]

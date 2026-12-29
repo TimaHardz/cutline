@@ -517,7 +517,9 @@ impl CutlineApp {
     pub(crate) fn media_bin(&mut self, ui: &mut egui::Ui) {
         for m in &self.media {
             self.thumbs.request(m);
-            self.proxies.request(m);
+            if self.quality.uses_proxies() {
+                self.proxies.request(m);
+            }
         }
         ui.horizontal(|ui| {
             section_title(ui, "Media");
@@ -779,7 +781,10 @@ impl CutlineApp {
                 Rect::from_min_size(thumb.left_top() + vec2(6.0, 6.0), g.size() + vec2(8.0, 4.0));
             p.rect_filled(badge, 4.0, Color32::from_black_alpha(170));
             p.galley(badge.min + vec2(4.0, 2.0), g, Color32::WHITE);
-        } else if self.proxies.is_ready(&m.path) && self.proxies.enabled {
+        } else if self.proxies.is_ready(&m.path)
+            && self.proxies.enabled
+            && self.quality.uses_proxies()
+        {
             let g = p.layout_no_wrap("PROXY".into(), FontId::proportional(9.0), Color32::BLACK);
             let badge =
                 Rect::from_min_size(thumb.left_top() + vec2(6.0, 6.0), g.size() + vec2(8.0, 4.0));
@@ -862,6 +867,16 @@ impl CutlineApp {
         let area = Rect::from_min_size(ui.cursor().min, avail);
         let rect = Rect::from_center_size(area.center(), vec2(cw * scale, ch * scale));
         let resp = ui.allocate_rect(area, Sense::click_and_drag());
+        // While a panel is being dragged the picture just stretches; it is
+        // redrawn at its new size on release.
+        let screen = if ui.input(|i| i.pointer.any_down()) {
+            self.preview_px
+        } else {
+            let px = rect.size() * ui.ctx().pixels_per_point();
+            (px.x.round() as u32, px.y.round() as u32)
+        };
+        self.preview_px = screen;
+        self.player.set_view(self.quality, screen);
         let p = ui.painter();
         let [r, g, b] = self.background;
         p.rect_filled(rect, 6.0, Color32::from_rgb(r, g, b));
@@ -911,22 +926,15 @@ impl CutlineApp {
             FontId::monospace(12.0),
             Color32::from_gray(120),
         );
+        let controls = Rect::from_center_size(bar.center(), vec2(5.0 * 40.0, 44.0));
         if let Some(c) = self.canvas {
-            p.text(
-                bar.right_center(),
-                Align2::RIGHT_CENTER,
-                format!(
-                    "{} · {}×{} · {:.0} fps",
-                    crate::project::aspect_label(c.size()),
-                    c.width,
-                    c.height,
-                    c.fps
-                ),
-                FontId::proportional(12.0),
-                Color32::from_gray(120),
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_max(controls.right_top(), bar.max))
+                    .layout(Layout::right_to_left(Align::Center)),
+                |ui| self.quality_picker(ui, c),
             );
         }
-        let controls = Rect::from_center_size(bar.center(), vec2(5.0 * 40.0, 44.0));
         let mut seek = None;
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -962,6 +970,39 @@ impl CutlineApp {
         );
         if let Some(s) = seek {
             self.player.seek(s);
+        }
+    }
+
+    /// How sharp the preview is, at the right of the player bar.
+    fn quality_picker(&mut self, ui: &mut egui::Ui, canvas: crate::project::Canvas) {
+        use crate::player::Quality;
+        let size = canvas.size();
+        let current = self.quality.on(size);
+        let mut pick = None;
+        theme::menu_button(ui, &format!("{} ▾", current.label()), |ui| {
+            for q in Quality::ALL.into_iter().filter(|q| q.on(size) == *q) {
+                let note = match q {
+                    Quality::Auto => "smoothest".to_string(),
+                    Quality::Full => format!("{}×{}", size.0, size.1),
+                    _ => String::new(),
+                };
+                let item = egui::Button::selectable(q == current, q.label()).shortcut_text(note);
+                if ui.add(item).clicked() {
+                    pick = Some(q);
+                }
+            }
+            pick.is_some()
+        })
+        .on_hover_text(format!(
+            "Preview quality. Exports always use full quality.\nProject: {} · {}×{} · {:.0} fps",
+            crate::project::aspect_label(size),
+            size.0,
+            size.1,
+            canvas.fps
+        ));
+        if let Some(q) = pick.filter(|q| *q != self.quality) {
+            self.quality = q;
+            q.save();
         }
     }
 
@@ -1894,10 +1935,14 @@ impl CutlineApp {
         }
         ui.add_space(10.0);
         sub_title(ui, "Preview");
-        ui.add(theme::toggle(&mut self.proxies.enabled, "Use proxies"))
-            .on_hover_text(
-                "Big recordings get a light 540p copy for smooth editing.\nExport always uses the originals.",
-            );
+        ui.add_enabled(
+            self.quality.uses_proxies(),
+            theme::toggle(&mut self.proxies.enabled, "Use proxies"),
+        )
+        .on_hover_text(
+            "Big recordings get a light 540p copy for smooth editing.\nExport always uses the originals.",
+        )
+        .on_disabled_hover_text("Proxies are only used when the preview quality is Auto or 360p.");
         let working = self.proxies.working.len();
         let note = if working > 0 {
             format!(
