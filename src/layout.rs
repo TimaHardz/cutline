@@ -1230,6 +1230,9 @@ impl CutlineApp {
                     (first(Action::PlayPause), "Play / pause"),
                     (first(Action::Split), "Split at playhead"),
                     (first(Action::Delete), "Delete clip"),
+                    (first(Action::Cut), "Cut clip"),
+                    (first(Action::Copy), "Copy clip"),
+                    (first(Action::Paste), "Paste at playhead"),
                     (first(Action::Detach), "Detach audio"),
                     (first(Action::AddText), "Add text"),
                     (
@@ -1750,7 +1753,7 @@ impl CutlineApp {
             fps,
             &self.thumbs,
         );
-        self.handle_timeline_output(out);
+        self.handle_timeline_output(ui.ctx(), out);
     }
 
     pub(crate) fn handle_drops(&mut self, ctx: &egui::Context) {

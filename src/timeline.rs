@@ -73,6 +73,8 @@ pub struct TimelineView {
     pub mark_out: Option<f64>,
     drag: Option<Drag>,
     context_clip: Option<u64>,
+    /// Something was copied, so the menus offer Paste.
+    pub can_paste: bool,
 }
 
 impl Default for TimelineView {
@@ -86,6 +88,7 @@ impl Default for TimelineView {
             mark_out: None,
             drag: None,
             context_clip: None,
+            can_paste: false,
         }
     }
 }
@@ -97,11 +100,15 @@ pub struct Output {
     pub scrubbing: bool,
     /// A context-menu action the app should run on a clip.
     pub action: Option<(ClipAction, u64)>,
+    /// Paste was picked from a menu.
+    pub paste: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ClipAction {
     Split,
+    Cut,
+    Copy,
     Delete,
     DetachAudio,
     ToggleAudio,
@@ -593,6 +600,13 @@ impl TimelineView {
                 }
             }
         }
+        let can_paste = self.can_paste;
+        let paste_item = |ui: &mut egui::Ui, out: &mut Output| {
+            if can_paste && ui.button("📋 Paste at playhead").clicked() {
+                out.paste = true;
+                ui.close();
+            }
+        };
         if let Some(id) = self.context_clip {
             let clip = timeline.find(id).and_then(|r| timeline.get(r)).cloned();
             resp.context_menu(|ui| {
@@ -601,6 +615,15 @@ impl TimelineView {
                     out.action = Some((ClipAction::Split, id));
                     ui.close();
                 }
+                if ui.button("✂ Cut").clicked() {
+                    out.action = Some((ClipAction::Cut, id));
+                    ui.close();
+                }
+                if ui.button("🗐 Copy").clicked() {
+                    out.action = Some((ClipAction::Copy, id));
+                    ui.close();
+                }
+                paste_item(ui, &mut out);
                 let on_video = timeline
                     .find(id)
                     .is_some_and(|r| r.kind == TrackKind::Video);
@@ -636,6 +659,8 @@ impl TimelineView {
                     ui.close();
                 }
             });
+        } else if can_paste {
+            resp.context_menu(|ui| paste_item(ui, &mut out));
         }
 
         // Files dragged in from the media bin (one or several).

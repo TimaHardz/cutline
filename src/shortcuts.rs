@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use egui::{Key, Modifiers};
+use egui::{Event, Key, Modifiers};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -20,6 +20,9 @@ pub enum Action {
     ToEnd,
     Split,
     Delete,
+    Cut,
+    Copy,
+    Paste,
     Detach,
     AddText,
     MarkIn,
@@ -34,7 +37,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 22] = [
+    pub const ALL: [Action; 25] = [
         Action::PlayPause,
         Action::Play,
         Action::Back5,
@@ -46,6 +49,9 @@ impl Action {
         Action::ToEnd,
         Action::Split,
         Action::Delete,
+        Action::Cut,
+        Action::Copy,
+        Action::Paste,
         Action::Detach,
         Action::AddText,
         Action::MarkIn,
@@ -72,6 +78,9 @@ impl Action {
             Action::ToEnd => "Go to end",
             Action::Split => "Split at playhead",
             Action::Delete => "Delete clip",
+            Action::Cut => "Cut clip",
+            Action::Copy => "Copy clip",
+            Action::Paste => "Paste at playhead",
             Action::Detach => "Detach audio",
             Action::AddText => "Add text",
             Action::MarkIn => "Mark in",
@@ -99,6 +108,9 @@ impl Action {
             Action::ToEnd => &["End"],
             Action::Split => &["S"],
             Action::Delete => &["Delete", "Backspace"],
+            Action::Cut => &["Ctrl+X"],
+            Action::Copy => &["Ctrl+C"],
+            Action::Paste => &["Ctrl+V"],
             Action::Detach => &["Ctrl+D"],
             Action::AddText => &["T"],
             Action::MarkIn => &["I"],
@@ -233,6 +245,27 @@ impl Default for Shortcuts {
     }
 }
 
+/// The window layer reports Ctrl+X, Ctrl+C and Ctrl+V as clipboard events
+/// instead of keys. Turns them back into keys so they work like any shortcut.
+/// Only for when no text field has the keyboard.
+pub fn clipboard_to_keys(events: &mut [Event]) {
+    for e in events {
+        let key = match e {
+            Event::Cut => Key::X,
+            Event::Copy => Key::C,
+            Event::Paste(_) | Event::PasteImage(_) => Key::V,
+            _ => continue,
+        };
+        *e = Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+        };
+    }
+}
+
 fn file() -> Option<PathBuf> {
     crate::project::autosave_path().map(|p| p.with_file_name("shortcuts.json"))
 }
@@ -306,6 +339,7 @@ impl Shortcuts {
         all.sort_by_key(|(_, c)| std::cmp::Reverse(c.weight()));
         let mut out = Vec::new();
         ctx.input_mut(|i| {
+            clipboard_to_keys(&mut i.events);
             for (a, c) in all {
                 if i.consume_key(c.modifiers(), c.key) && !out.contains(&a) {
                     out.push(a);
@@ -332,6 +366,20 @@ mod tests {
         let d = Shortcuts::default();
         for a in Action::ALL {
             assert_eq!(d.get(a).len(), a.defaults().len(), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn clipboard_events_trigger_shortcuts() {
+        let ctx = egui::Context::default();
+        let s = Shortcuts::default();
+        for (event, action) in [
+            (Event::Cut, Action::Cut),
+            (Event::Copy, Action::Copy),
+            (Event::Paste("x".into()), Action::Paste),
+        ] {
+            ctx.input_mut(|i| i.events = vec![event]);
+            assert_eq!(s.pressed(&ctx), [action]);
         }
     }
 

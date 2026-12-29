@@ -29,6 +29,7 @@ videos are never touched.
   Drag files from the media bin onto any track.
 - Split, trim by dragging clip edges, move clips between tracks, detach audio, delete.
   Edges snap to other clips and the playhead.
+- Cut or copy clips and paste them at the playhead, in as many spots as you want.
 - Select several files or clips by dragging a box around them, or with Ctrl/Shift-click.
   Drag any selected clip to move the whole selection together.
 - Hide, mute or lock each track.
@@ -79,6 +80,8 @@ videos are never touched.
 | Home / End | Go to start / end |
 | S | Split at the playhead |
 | Delete | Delete selected clips |
+| Ctrl+X / Ctrl+C | Cut / copy selected clips |
+| Ctrl+V | Paste at the playhead, as many times as you like |
 | Ctrl+D | Detach audio |
 | T | Add text |
 | I / O | Mark in / out (Alt+X clears them) |
