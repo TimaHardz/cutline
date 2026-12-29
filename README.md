@@ -27,7 +27,7 @@ videos are never touched.
   Export always uses the originals. Turn proxies off or clear them in the Project panel.
 - Timeline with a main track, overlay video tracks (picture-in-picture) and audio tracks.
   Drag files from the media bin onto any track.
-- Split, trim by dragging clip edges, move clips between tracks, detach audio, delete.
+- Split, trim or stretch by dragging clip edges (text and images can be any length), move clips between tracks, detach audio, delete.
   Edges snap to other clips and the playhead.
 - Select several files or clips by dragging a box around them, or with Ctrl/Shift-click.
   Drag any selected clip to move the whole selection together.

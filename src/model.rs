@@ -760,7 +760,7 @@ impl Timeline {
         true
     }
 
-    /// Sets a clip's source in point. Off the main track this also moves its
+    /// Sets a clip's source in point; for a still, below 0 makes it longer. Off the main track this also moves its
     /// start so the right edge stays put.
     pub fn trim_start(&mut self, r: ClipRef, new_src_in: f64, min_len: f64) {
         let main = Self::is_main(r.kind, r.track);
@@ -770,7 +770,10 @@ impl Timeline {
             self.tracks(r.kind)[r.track].clips[r.clip - 1].end()
         };
         let Some(c) = self.get_mut(r) else { return };
-        let mut src_in = new_src_in.clamp(0.0, c.src_out - min_len * c.speed);
+        // Stills have no beginning to run out of, so they can grow leftwards too.
+        let still = c.media.is_image();
+        let first = if still { f64::MIN } else { 0.0 };
+        let mut src_in = new_src_in.clamp(first, c.src_out - min_len * c.speed);
         if !main {
             // Don't grow into the previous clip (or before 0).
             let earliest = c.src_in - (c.start - prev_end) * c.speed;
@@ -778,6 +781,10 @@ impl Timeline {
             c.start += (src_in - c.src_in) / c.speed;
         }
         c.src_in = src_in;
+        if src_in < 0.0 {
+            c.src_out -= src_in;
+            c.src_in = 0.0;
+        }
         self.normalize();
     }
 
@@ -1034,6 +1041,16 @@ mod tests {
         assert_eq!(t.video[0].clips[1].start, 4.0);
         t.trim_end(main_ref(0), 2.0, 0.01);
         assert_eq!(t.video[0].clips[1].start, 2.0);
+    }
+
+    #[test]
+    fn video_cannot_start_before_its_file_does() {
+        let mut t = Timeline::default();
+        let id = t.insert(video("a", 10.0), TrackKind::Video, 1, 5.0);
+        t.trim_start(t.find(id).unwrap(), 2.0, 0.01);
+        t.trim_start(t.find(id).unwrap(), -3.0, 0.01);
+        let c = t.get(t.find(id).unwrap()).unwrap();
+        assert_eq!((c.start, c.src_in, c.end()), (5.0, 0.0, 15.0));
     }
 
     #[test]
