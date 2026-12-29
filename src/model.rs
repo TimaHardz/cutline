@@ -36,6 +36,9 @@ pub struct Transform {
     pub y: f32,
     /// 1.0 = fit inside the canvas.
     pub scale: f32,
+    /// Extra width and height factors, for frames resized freely by an edge.
+    /// Equal values keep the source's proportions.
+    pub stretch: [f32; 2],
     pub opacity: f32,
     /// Crop from each side as a fraction of the source: left, top, right, bottom.
     pub crop: [f32; 4],
@@ -49,6 +52,7 @@ impl Default for Transform {
             x: 0.0,
             y: 0.0,
             scale: 1.0,
+            stretch: [1.0; 2],
             opacity: 1.0,
             crop: [0.0; 4],
             flip_h: false,
@@ -162,8 +166,9 @@ impl Transform {
         let vis_h = sh * (1.0 - t - b).max(0.01);
         // "Fit" uses the cropped size, so cropping zooms in like CapCut.
         let fit = (cw / vis_w).min(ch / vis_h) * self.scale;
-        let (fw, fh) = (sw * fit, sh * fit);
-        let (vw, vh) = (vis_w * fit, vis_h * fit);
+        let (kx, ky) = (fit * self.stretch[0], fit * self.stretch[1]);
+        let (fw, fh) = (sw * kx, sh * ky);
+        let (vw, vh) = (vis_w * kx, vis_h * ky);
         let vx = cw / 2.0 + self.x * cw - vw / 2.0;
         let vy = ch / 2.0 + self.y * ch - vh / 2.0;
         // Flipping mirrors which side the crop comes from.
@@ -175,7 +180,7 @@ impl Transform {
         }
     }
 
-    /// Scale that makes the clip cover the whole canvas.
+    /// Scale that makes the clip, in its own proportions, cover the whole canvas.
     pub fn fill_scale(&self, src: (u32, u32), canvas: (u32, u32)) -> f32 {
         let [l, t, r, b] = self.crop;
         let vis_w = src.0 as f32 * (1.0 - l - r).max(0.01);
@@ -185,6 +190,22 @@ impl Transform {
         fill / fit
     }
 }
+
+/// Where to line a clip's frame up on the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignTo {
+    Left,
+    CenterX,
+    Right,
+    Top,
+    CenterY,
+    Bottom,
+}
+
+/// Smallest side of a frame in canvas pixels, and the largest as a multiple
+/// of the canvas.
+const MIN_FRAME_PX: f32 = 8.0;
+const MAX_FRAME: f32 = 10.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
@@ -277,6 +298,70 @@ impl Clip {
 
     pub fn is_text(&self) -> bool {
         self.text.is_some()
+    }
+
+    /// The clip's frame on the canvas: x, y, w, h in canvas pixels. For text
+    /// this hugs the words, not the canvas-sized layer they are drawn on.
+    pub fn frame(&self, canvas: (u32, u32)) -> Option<[f32; 4]> {
+        let v = self.media.video.as_ref()?;
+        let p = self.transform.placement((v.width, v.height), canvas);
+        let Some(style) = &self.text else {
+            return Some(p.visible);
+        };
+        let (kw, kh) = crate::text::extent(style, canvas);
+        let [fx, fy, fw, fh] = p.full;
+        let [vx, vy, vw, vh] = p.visible;
+        let x0 = (fx + fw * (1.0 - kw) / 2.0).max(vx);
+        let y0 = (fy + fh * (1.0 - kh) / 2.0).max(vy);
+        let x1 = (fx + fw * (1.0 + kw) / 2.0).min(vx + vw);
+        let y1 = (fy + fh * (1.0 + kh) / 2.0).min(vy + vh);
+        // Cropped down to nothing: fall back to the layer itself.
+        if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+            return Some(p.visible);
+        }
+        Some([x0, y0, x1 - x0, y1 - y0])
+    }
+
+    /// Moves and resizes the clip so its frame becomes `to` (x, y, w, h).
+    /// Width and height are independent; the picture stretches to fit.
+    pub fn set_frame(&mut self, canvas: (u32, u32), to: [f32; 4]) {
+        let Some(from) = self.frame(canvas) else {
+            return;
+        };
+        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+        let kx = to[2].clamp(MIN_FRAME_PX, cw * MAX_FRAME) / from[2];
+        let ky = to[3].clamp(MIN_FRAME_PX, ch * MAX_FRAME) / from[3];
+        let tr = &mut self.transform;
+        if to[2..] == from[2..] {
+            // Only moving: leave the size exactly as it is.
+        } else if (kx - ky).abs() < 1e-4 {
+            tr.scale *= kx;
+        } else {
+            tr.stretch[0] *= kx;
+            tr.stretch[1] *= ky;
+        }
+        if let Some(now) = self.frame(canvas) {
+            self.transform.x += (to[0] - now[0]) / cw;
+            self.transform.y += (to[1] - now[1]) / ch;
+        }
+    }
+
+    /// Moves the clip so its frame touches a side of the canvas or sits in
+    /// the middle, without changing the other direction.
+    pub fn align(&mut self, canvas: (u32, u32), to: AlignTo) {
+        let Some([x, y, w, h]) = self.frame(canvas) else {
+            return;
+        };
+        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+        let tr = &mut self.transform;
+        match to {
+            AlignTo::Left => tr.x -= x / cw,
+            AlignTo::CenterX => tr.x += ((cw - w) / 2.0 - x) / cw,
+            AlignTo::Right => tr.x += (cw - w - x) / cw,
+            AlignTo::Top => tr.y -= y / ch,
+            AlignTo::CenterY => tr.y += ((ch - h) / 2.0 - y) / ch,
+            AlignTo::Bottom => tr.y += (ch - h - y) / ch,
+        }
     }
 
     /// Audio fades including any cross-fade with the neighbours.
@@ -445,11 +530,28 @@ pub struct ClipRef {
     pub clip: usize,
 }
 
+/// A marked moment on the timeline, with an optional note.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub id: u64,
+    /// Timeline time.
+    pub t: f64,
+    #[serde(default)]
+    pub note: String,
+    /// The clip the marker sits on and the source time it points at, so it
+    /// stays with its moment when edits shift the clip.
+    #[serde(default)]
+    pub anchor: Option<(u64, f64)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Timeline {
     /// Index 0 is the main (magnetic) track; higher tracks draw on top.
     pub video: Vec<Track>,
     pub audio: Vec<Track>,
+    /// In no particular order.
+    #[serde(default)]
+    pub markers: Vec<Marker>,
 }
 
 impl Default for Timeline {
@@ -457,6 +559,7 @@ impl Default for Timeline {
         Self {
             video: vec![Track::new(TrackKind::Video)],
             audio: vec![Track::new(TrackKind::Audio)],
+            markers: Vec::new(),
         }
     }
 }
@@ -555,6 +658,63 @@ impl Timeline {
             t.clear_xfades();
         }
         self.video[0].compact();
+        self.follow_clips();
+    }
+
+    /// Moves markers along with the clips they sit on. A marker whose moment
+    /// was trimmed off waits at the clip's edge, and returns if the trim is
+    /// undone by dragging back.
+    fn follow_clips(&mut self) {
+        let mut markers = std::mem::take(&mut self.markers);
+        for m in &mut markers {
+            let clip = m
+                .anchor
+                .and_then(|(id, src)| Some((self.get(self.find(id)?)?, src)));
+            if let Some((c, src)) = clip {
+                let src = src.clamp(c.src_in, c.src_out);
+                m.t = c.start + (src - c.src_in) / c.speed;
+            }
+        }
+        self.markers = markers;
+    }
+
+    /// What a marker at `t` should follow: the main track's clip there, or
+    /// failing that any other clip.
+    fn anchor_at(&self, t: f64) -> Option<(u64, f64)> {
+        let at = |c: &&Clip| c.contains(t);
+        self.all_clips()
+            .find(at)
+            // Clips don't contain their own end, so check that last.
+            .or_else(|| self.all_clips().find(|c| (c.end() - t).abs() < 1e-6))
+            .map(|c| (c.id, c.src_at(t)))
+    }
+
+    /// Adds an empty marker at `t`, or finds the one already there (within
+    /// `min_gap`). Returns its id and whether it is new.
+    pub fn add_marker(&mut self, t: f64, min_gap: f64) -> (u64, bool) {
+        if let Some(m) = self.markers.iter().find(|m| (m.t - t).abs() < min_gap) {
+            return (m.id, false);
+        }
+        let id = new_id();
+        self.markers.push(Marker {
+            id,
+            t,
+            note: String::new(),
+            anchor: self.anchor_at(t),
+        });
+        (id, true)
+    }
+
+    pub fn move_marker(&mut self, id: u64, t: f64) {
+        let anchor = self.anchor_at(t);
+        if let Some(m) = self.markers.iter_mut().find(|m| m.id == id) {
+            m.t = t;
+            m.anchor = anchor;
+        }
+    }
+
+    pub fn remove_marker(&mut self, id: u64) {
+        self.markers.retain(|m| m.id != id);
     }
 
     /// Visible video layers at time `t`, bottom to top.
@@ -624,7 +784,7 @@ impl Timeline {
         self.place(clip, kind, track);
     }
 
-    fn place(&mut self, mut clip: Clip, kind: TrackKind, track: usize) {
+    fn place(&mut self, clip: Clip, kind: TrackKind, track: usize) {
         let tracks = self.tracks_mut(kind);
         let track = track.min(tracks.len());
         if track == tracks.len() {
@@ -638,8 +798,9 @@ impl Timeline {
                 .iter()
                 .position(|c| c.start + c.duration() / 2.0 > clip.start)
                 .unwrap_or(main.clips.len());
-            clip.start = 0.0;
             main.clips.insert(pos, clip);
+            // Settle start times from the new order before anything sorts by them.
+            main.compact();
         } else {
             let (s, e) = (clip.start, clip.end());
             let tracks = self.tracks_mut(kind);
@@ -723,6 +884,7 @@ impl Timeline {
             for (k, c) in block.into_iter().enumerate() {
                 main.clips.insert(pos + k, c);
             }
+            main.compact();
             self.normalize();
         }
 
@@ -742,9 +904,11 @@ impl Timeline {
         if !clip.contains(t) || t - clip.start < min_len || clip.end() - t < min_len {
             return false;
         }
+        let left_id = clip.id;
         let mut right = clip.clone();
         right.id = new_id();
         right.src_in = clip.src_at(t);
+        let (right_id, cut) = (right.id, right.src_in);
         right.start = t;
         right.fade_in = 0.0;
         right.picture_fade_in = 0.0;
@@ -756,11 +920,18 @@ impl Timeline {
         self.tracks_mut(r.kind)[r.track]
             .clips
             .insert(r.clip + 1, right);
+        for m in &mut self.markers {
+            if let Some((id, src)) = &mut m.anchor {
+                if *id == left_id && *src >= cut {
+                    *id = right_id;
+                }
+            }
+        }
         self.normalize();
         true
     }
 
-    /// Sets a clip's source in point. Off the main track this also moves its
+    /// Sets a clip's source in point; for a still, below 0 makes it longer. Off the main track this also moves its
     /// start so the right edge stays put.
     pub fn trim_start(&mut self, r: ClipRef, new_src_in: f64, min_len: f64) {
         let main = Self::is_main(r.kind, r.track);
@@ -770,7 +941,10 @@ impl Timeline {
             self.tracks(r.kind)[r.track].clips[r.clip - 1].end()
         };
         let Some(c) = self.get_mut(r) else { return };
-        let mut src_in = new_src_in.clamp(0.0, c.src_out - min_len * c.speed);
+        // Stills have no beginning to run out of, so they can grow leftwards too.
+        let still = c.media.is_image();
+        let first = if still { f64::MIN } else { 0.0 };
+        let mut src_in = new_src_in.clamp(first, c.src_out - min_len * c.speed);
         if !main {
             // Don't grow into the previous clip (or before 0).
             let earliest = c.src_in - (c.start - prev_end) * c.speed;
@@ -778,6 +952,10 @@ impl Timeline {
             c.start += (src_in - c.src_in) / c.speed;
         }
         c.src_in = src_in;
+        if src_in < 0.0 {
+            c.src_out -= src_in;
+            c.src_in = 0.0;
+        }
         self.normalize();
     }
 
@@ -797,13 +975,24 @@ impl Timeline {
         self.normalize();
     }
 
+    /// Markers on the clip are kept, so no note is lost. On the main track
+    /// they move to where the gap closed.
     pub fn remove(&mut self, r: ClipRef) {
-        if let Some(t) = self.tracks_mut(r.kind).get_mut(r.track) {
-            if r.clip < t.clips.len() {
-                t.clips.remove(r.clip);
-            }
-        }
+        let Some(gone) = self.get(r).cloned() else {
+            return;
+        };
+        self.tracks_mut(r.kind)[r.track].clips.remove(r.clip);
         self.normalize();
+        let orphans: Vec<(u64, f64)> = self
+            .markers
+            .iter()
+            .filter(|m| m.anchor.is_some_and(|(id, _)| id == gone.id))
+            .map(|m| (m.id, m.t))
+            .collect();
+        for (id, t) in orphans {
+            let main = Self::is_main(r.kind, r.track);
+            self.move_marker(id, if main { gone.start } else { t });
+        }
         self.drop_empty_tracks();
     }
 
@@ -928,6 +1117,115 @@ impl Timeline {
     }
 }
 
+/// Clips copied from the timeline. `start` counts from the earliest one.
+#[derive(Debug, Clone, Default)]
+pub struct Copied {
+    clips: Vec<(TrackKind, usize, Clip)>,
+}
+
+impl Copied {
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty()
+    }
+}
+
+impl Timeline {
+    pub fn copy(&self, ids: &[u64]) -> Copied {
+        let mut clips = Vec::new();
+        for kind in [TrackKind::Video, TrackKind::Audio] {
+            for (ti, track) in self.tracks(kind).iter().enumerate() {
+                for (ci, c) in track.clips.iter().enumerate() {
+                    if !ids.contains(&c.id) {
+                        continue;
+                    }
+                    let mut copy = c.clone();
+                    // A cross-fade only makes sense with the clip it fades from.
+                    if ci == 0 || !ids.contains(&track.clips[ci - 1].id) {
+                        copy.xfade = 0.0;
+                    }
+                    clips.push((kind, ti, copy));
+                }
+            }
+        }
+        let origin = clips
+            .iter()
+            .map(|(_, _, c)| c.start)
+            .fold(f64::MAX, f64::min);
+        for (_, _, c) in &mut clips {
+            c.start -= origin;
+        }
+        Copied { clips }
+    }
+
+    /// Pastes at `t` and returns the new clips' ids. Main track clips go in
+    /// exactly there, splitting the clip under them and pushing the rest
+    /// later. Others keep their track, or use the next free one. Locked
+    /// tracks are left alone.
+    pub fn paste(&mut self, copied: &Copied, t: f64, min_len: f64) -> Vec<u64> {
+        let mut ids = Vec::new();
+        let main_open = !self.video[0].locked;
+        let (block, loose): (Vec<_>, Vec<_>) = copied
+            .clips
+            .iter()
+            .cloned()
+            .map(|(kind, track, mut c)| {
+                c.id = new_id();
+                ids.push(c.id);
+                (kind, track, c)
+            })
+            .partition(|(kind, track, _)| main_open && Self::is_main(*kind, *track));
+
+        // Timeline time of the copied clips' origin.
+        let mut base = t;
+        if let Some((_, _, first)) = block.first() {
+            let (first_id, offset) = (first.id, first.start);
+            let at = t + offset;
+            let pos = match self.video[0].clip_at(at) {
+                Some(clip) => {
+                    let r = ClipRef {
+                        kind: TrackKind::Video,
+                        track: 0,
+                        clip,
+                    };
+                    let c = &self.video[0].clips[clip];
+                    let before = at - c.start < c.end() - at;
+                    // Too close to an edge to split: go in at that edge.
+                    if !self.split(r, at, min_len) && before {
+                        clip
+                    } else {
+                        clip + 1
+                    }
+                }
+                None => self.video[0].clips.len(),
+            };
+            self.video[0]
+                .clips
+                .splice(pos..pos, block.into_iter().map(|(_, _, c)| c));
+            // Settle start times from the new order before anything sorts by them.
+            self.video[0].compact();
+            self.normalize();
+            if let Some(c) = self.find(first_id).and_then(|r| self.get(r)) {
+                base = c.start - offset;
+            }
+        }
+        for (kind, track, mut c) in loose {
+            c.start = (base + c.start).max(0.0);
+            let (s, e) = (c.start, c.end());
+            let first = if kind == TrackKind::Video { 1 } else { 0 };
+            let tracks = self.tracks_mut(kind);
+            let i = (track.max(first)..tracks.len())
+                .find(|&i| !tracks[i].locked && tracks[i].is_free(s, e, None))
+                .unwrap_or_else(|| {
+                    tracks.push(Track::new(kind));
+                    tracks.len() - 1
+                });
+            tracks[i].clips.push(c);
+        }
+        self.normalize();
+        ids
+    }
+}
+
 /// Unlimited undo/redo by snapshotting the timeline. Media is shared through
 /// `Arc`, so a snapshot is small.
 #[derive(Default)]
@@ -1037,6 +1335,16 @@ mod tests {
     }
 
     #[test]
+    fn video_cannot_start_before_its_file_does() {
+        let mut t = Timeline::default();
+        let id = t.insert(video("a", 10.0), TrackKind::Video, 1, 5.0);
+        t.trim_start(t.find(id).unwrap(), 2.0, 0.01);
+        t.trim_start(t.find(id).unwrap(), -3.0, 0.01);
+        let c = t.get(t.find(id).unwrap()).unwrap();
+        assert_eq!((c.start, c.src_in, c.end()), (5.0, 0.0, 15.0));
+    }
+
+    #[test]
     fn overlay_tracks_keep_positions_and_avoid_overlap() {
         let mut t = Timeline::default();
         t.append(video("main", 30.0));
@@ -1119,6 +1427,65 @@ mod tests {
         );
     }
 
+    fn near(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.05)
+    }
+
+    #[test]
+    fn frame_resizes_freely_and_aligns() {
+        let canvas = (1000, 500);
+        for (flip, crop) in [(false, [0.0; 4]), (true, [0.2, 0.1, 0.0, 0.3])] {
+            let mut c = Clip::new(video("a.mp4", 10.0));
+            c.transform.flip_h = flip;
+            c.transform.crop = crop;
+            // Width only, then height only, with the other edges staying put.
+            c.set_frame(canvas, [100.0, 50.0, 300.0, 200.0]);
+            assert!(near(c.frame(canvas).unwrap(), [100.0, 50.0, 300.0, 200.0]));
+            c.set_frame(canvas, [100.0, 50.0, 450.0, 200.0]);
+            assert!(near(c.frame(canvas).unwrap(), [100.0, 50.0, 450.0, 200.0]));
+            // Same proportions: only the scale changes.
+            let stretch = c.transform.stretch;
+            c.set_frame(canvas, [100.0, 50.0, 225.0, 100.0]);
+            assert_eq!(c.transform.stretch, stretch);
+            assert!(near(c.frame(canvas).unwrap(), [100.0, 50.0, 225.0, 100.0]));
+
+            for (to, x, y) in [
+                (AlignTo::Left, 0.0, 50.0),
+                (AlignTo::Right, 775.0, 50.0),
+                (AlignTo::Top, 775.0, 0.0),
+                (AlignTo::Bottom, 775.0, 400.0),
+                (AlignTo::CenterX, 387.5, 400.0),
+                (AlignTo::CenterY, 387.5, 200.0),
+            ] {
+                c.align(canvas, to);
+                let f = c.frame(canvas).unwrap();
+                assert!(near(f, [x, y, 225.0, 100.0]), "{to:?}: {f:?}");
+            }
+            // Never collapses to nothing.
+            c.set_frame(canvas, [0.0, 0.0, -20.0, 100.0]);
+            assert!(c.frame(canvas).unwrap()[2] >= 7.9);
+        }
+    }
+
+    #[test]
+    fn text_frame_hugs_the_words() {
+        let canvas = (1920, 1080);
+        let mut c = Clip::new_text(canvas, TextStyle::default());
+        let [x, y, w, h] = c.frame(canvas).unwrap();
+        assert!(w > 100.0 && w < 1000.0 && h > 60.0 && h < 300.0, "{w}x{h}");
+        assert!((x + w / 2.0 - 960.0).abs() < 0.1 && (y + h / 2.0 - 540.0).abs() < 0.1);
+        c.align(canvas, AlignTo::Bottom);
+        assert!(near(c.frame(canvas).unwrap(), [x, 1080.0 - h, w, h]));
+        c.set_frame(canvas, [100.0, 200.0, 900.0, 150.0]);
+        assert!(near(c.frame(canvas).unwrap(), [100.0, 200.0, 900.0, 150.0]));
+    }
+
+    #[test]
+    fn transforms_saved_without_stretch_still_load() {
+        let t: Transform = serde_json::from_str(r#"{"x":0.1,"scale":2.0}"#).unwrap();
+        assert_eq!((t.x, t.scale, t.stretch), (0.1, 2.0, [1.0, 1.0]));
+    }
+
     #[test]
     fn slices_and_keeps_selected() {
         let m = video("a.mp4", 10.0);
@@ -1137,6 +1504,139 @@ mod tests {
         assert_eq!(o.clip_count(), 1);
         assert_eq!(o.video[0].clips[0].start, 0.0);
         assert!((tl.only(&[a]).duration() - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn markers_stay_with_their_moment() {
+        let mut t = Timeline::default();
+        t.append(video("a", 100.0));
+        t.append(video("b", 50.0));
+        let (m, new) = t.add_marker(70.0, 0.02);
+        assert!(new);
+        // Pressing again on the same spot finds the same marker.
+        assert_eq!(t.add_marker(70.01, 0.02), (m, false));
+        let at = |t: &Timeline| t.markers.iter().find(|x| x.id == m).unwrap().t;
+        // Cut out 10..30: the moment is now 20 s earlier.
+        assert!(t.split(main_ref(0), 10.0, 0.01));
+        assert!(t.split(main_ref(1), 30.0, 0.01));
+        assert_eq!(at(&t), 70.0);
+        t.remove(main_ref(1));
+        assert_eq!(at(&t), 50.0);
+        // Double speed on the marked clip (10..80, marker 40 s in).
+        t.set_speed(main_ref(1), 2.0);
+        assert_eq!(at(&t), 30.0);
+        t.set_speed(main_ref(1), 1.0);
+        // Trimmed off: waits at the edge, and comes back.
+        t.trim_end(main_ref(1), 50.0, 0.01);
+        assert_eq!(at(&t), 30.0);
+        t.trim_end(main_ref(1), 100.0, 0.01);
+        assert_eq!(at(&t), 50.0);
+        // Reordering the clip carries the marker along.
+        t.move_clip(main_ref(1), 0, 0.0).unwrap();
+        assert_eq!(at(&t), 40.0);
+        // Deleting the clip keeps the marker where the gap closed.
+        t.remove(main_ref(0));
+        assert_eq!(at(&t), 0.0);
+        t.move_marker(m, 12.0);
+        assert_eq!(at(&t), 12.0);
+        t.remove_marker(m);
+        assert!(t.markers.is_empty());
+    }
+
+    #[test]
+    fn main_track_clips_land_where_they_are_dropped() {
+        let build = || {
+            let mut t = Timeline::default();
+            let ids = ["a", "b", "c", "d"].map(|n| t.append(video(n, 10.0)));
+            (t, ids)
+        };
+        let order = |t: &Timeline| -> Vec<u64> { t.video[0].clips.iter().map(|c| c.id).collect() };
+
+        let (mut t, [a, b, c, d]) = build();
+        let x = t.insert(video("x", 5.0), TrackKind::Video, 0, 29.0);
+        assert_eq!(order(&t), [a, b, c, x, d]);
+
+        let (mut t, [a, b, c, d]) = build();
+        t.move_clip(main_ref(0), 0, 19.0);
+        assert_eq!(order(&t), [b, c, a, d]);
+
+        let (mut t, [a, b, c, d]) = build();
+        t.move_group(&[a, b], 19.0);
+        assert_eq!(order(&t), [c, d, a, b]);
+
+        let (mut t, [a, b, c, d]) = build();
+        t.move_group(&[c, d], -20.0);
+        assert_eq!(order(&t), [c, d, a, b]);
+    }
+
+    #[test]
+    fn cut_piece_pastes_in_two_spots() {
+        let mut t = Timeline::default();
+        t.append(video("a", 100.0));
+        assert!(t.split(main_ref(0), 10.0, 0.01));
+        assert!(t.split(main_ref(1), 15.0, 0.01));
+        let piece = t.video[0].clips[1].id;
+        let copied = t.copy(&[piece]);
+        t.remove(main_ref(1));
+        assert_eq!(t.duration(), 95.0);
+
+        // In the middle of a clip, then right at the start.
+        let a = t.paste(&copied, 50.0, 0.01);
+        let b = t.paste(&copied, 0.0, 0.01);
+        assert_eq!(t.duration(), 105.0);
+        let at = |id: u64| t.get(t.find(id).unwrap()).unwrap();
+        assert_eq!((at(b[0]).start, at(b[0]).src_in), (0.0, 10.0));
+        assert_eq!((at(a[0]).start, at(a[0]).src_in), (55.0, 10.0));
+        assert_eq!(at(a[0]).duration(), 5.0);
+        // What was under the playhead carries on after the pasted piece.
+        let after = &t.video[0].clips[t.find(a[0]).unwrap().clip + 1];
+        assert_eq!((after.start, after.src_in), (60.0, 55.0));
+        assert!(a[0] != b[0] && a[0] != piece);
+    }
+
+    #[test]
+    fn paste_carries_markers_and_keeps_the_frame() {
+        let canvas = (1920, 1080);
+        let mut t = Timeline::default();
+        let a = t.append(video("a", 100.0));
+        let c = t.get_mut(main_ref(0)).unwrap();
+        c.set_frame(canvas, [100.0, 50.0, 300.0, 700.0]);
+        c.align(canvas, AlignTo::Bottom);
+        let frame = c.frame(canvas).unwrap();
+        let (early, _) = t.add_marker(20.0, 0.02);
+        let (late, _) = t.add_marker(70.0, 0.02);
+        // Pasted in the middle: only the moment after it moves.
+        let ids = t.paste(&t.copy(&[a]), 50.0, 0.01);
+        let at = |id| t.markers.iter().find(|m| m.id == id).unwrap().t;
+        assert_eq!((at(early), at(late)), (20.0, 170.0));
+        let pasted = t.get(t.find(ids[0]).unwrap()).unwrap();
+        assert!(near(pasted.frame(canvas).unwrap(), frame));
+    }
+
+    #[test]
+    fn paste_keeps_layers_together_and_skips_locked_tracks() {
+        let mut t = Timeline::default();
+        let m = t.append(video("main", 10.0));
+        t.append(video("rest", 20.0));
+        let o = t.insert(video("logo", 2.0), TrackKind::Video, 1, 3.0);
+        let s = t.insert(sound("song", 4.0), TrackKind::Audio, 0, 1.0);
+        let copied = t.copy(&[m, o, s]);
+        let ids = t.paste(&copied, 20.0, 0.01);
+        let starts: Vec<f64> = ids
+            .iter()
+            .map(|&i| t.get(t.find(i).unwrap()).unwrap().start)
+            .collect();
+        assert_eq!(starts, [20.0, 23.0, 21.0]);
+        assert_eq!((t.video.len(), t.audio.len()), (2, 1));
+        // The same spot again: overlay and sound move to free tracks.
+        t.paste(&t.copy(&[o, s]), 1.0, 0.01);
+        assert_eq!((t.video.len(), t.audio.len()), (3, 2));
+
+        t.video[0].locked = true;
+        let before = t.video[0].clone();
+        let ids = t.paste(&copied, 0.0, 0.01);
+        assert_eq!(t.video[0], before);
+        assert_eq!(t.find(ids[0]).unwrap().kind, TrackKind::Video);
     }
 
     #[test]

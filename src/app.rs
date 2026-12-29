@@ -8,7 +8,7 @@ use egui::{Key, Modifiers, RichText, TextureHandle, TextureOptions};
 use crate::export;
 use crate::export_dialog::ExportDialog;
 use crate::layout;
-use crate::model::{ClipRef, History, Timeline, TrackKind};
+use crate::model::{ClipRef, Copied, History, Timeline, TrackKind};
 use crate::player::{Player, Scene};
 use crate::probe::{self, MediaInfo};
 use crate::project::{self, Canvas, ProjectFile};
@@ -43,6 +43,9 @@ pub struct CutlineApp {
     pub(crate) update: UpdateState,
     pub(crate) thumbs: crate::thumbs::Thumbnails,
     pub(crate) proxies: crate::proxy::Proxies,
+    pub(crate) quality: crate::player::Quality,
+    /// Size of the preview on screen, in physical pixels.
+    pub(crate) preview_px: (u32, u32),
     /// Media bin selection (paths, in click order).
     pub(crate) bin_selected: Vec<PathBuf>,
     /// Rubber-band selection in the media bin: start point and what was selected before.
@@ -60,6 +63,8 @@ pub struct CutlineApp {
 
     pub(crate) timeline: Timeline,
     pub(crate) history: History,
+    /// Clips from the last cut or copy.
+    copied: Copied,
     /// Output canvas: taken from the first video added, changeable in the inspector.
     pub(crate) canvas: Option<Canvas>,
     pub(crate) background: [u8; 3],
@@ -106,6 +111,7 @@ impl CutlineApp {
             ffmpeg_version: ffmpeg_version(),
             timeline: Timeline::default(),
             history: History::default(),
+            copied: Copied::default(),
             canvas: None,
             background: [0, 0, 0],
             view: TimelineView::default(),
@@ -124,6 +130,8 @@ impl CutlineApp {
             player: Player::new(cc.egui_ctx.clone()),
             thumbs: crate::thumbs::Thumbnails::new(cc.egui_ctx.clone()),
             proxies: crate::proxy::Proxies::new(cc.egui_ctx.clone()),
+            quality: crate::player::Quality::load(),
+            preview_px: (1280, 720),
             bin_selected: Vec::new(),
             bin_marquee: None,
             crop_mode: None,
@@ -267,6 +275,21 @@ impl CutlineApp {
         self.sync_scene();
     }
 
+    /// Marks the moment at the playhead and opens its note for typing.
+    pub(crate) fn add_marker(&mut self) {
+        if self.timeline.is_empty() {
+            return;
+        }
+        self.commit_edit();
+        let before = self.timeline.clone();
+        let t = self.player.time().min(self.timeline.duration());
+        let (id, new) = self.timeline.add_marker(t, 0.5 / self.fps());
+        if new {
+            self.history.record(&before);
+        }
+        self.view.edit_marker(id);
+    }
+
     fn ensure_canvas(&mut self) {
         if self.canvas.is_some() {
             return;
@@ -339,12 +362,55 @@ impl CutlineApp {
         }
     }
 
+    /// Copies the selected clips, or the one under the playhead. Returns
+    /// their ids.
+    pub(crate) fn copy_selected(&mut self, ctx: &egui::Context) -> Vec<u64> {
+        let mut ids = self.view.all_selected();
+        if ids.is_empty() {
+            let r = self.target_at(self.player.time());
+            ids.extend(r.and_then(|r| self.timeline.get(r)).map(|c| c.id));
+        }
+        let copied = self.timeline.copy(&ids);
+        if !copied.is_empty() {
+            self.copied = copied;
+            // Ctrl+V only reaches the app when the system clipboard has
+            // something on it.
+            ctx.copy_text("Cutline clip".into());
+        }
+        ids
+    }
+
+    pub(crate) fn cut_selected(&mut self, ctx: &egui::Context) {
+        self.commit_edit();
+        let ids = self.copy_selected(ctx);
+        self.delete_clips(ids);
+    }
+
+    pub(crate) fn paste(&mut self) {
+        if self.copied.is_empty() {
+            return;
+        }
+        self.commit_edit();
+        self.history.record(&self.timeline);
+        let ids = self
+            .timeline
+            .paste(&self.copied, self.player.time(), 1.0 / self.fps());
+        self.view.select(ids.first().copied());
+        self.view.group = ids.into_iter().skip(1).collect();
+        self.ensure_canvas();
+        self.sync_scene();
+    }
+
     pub(crate) fn delete_selected(&mut self) {
         let mut ids = self.view.all_selected();
         if ids.is_empty() {
             let r = self.target_at(self.player.time());
             ids.extend(r.and_then(|r| self.timeline.get(r)).map(|c| c.id));
         }
+        self.delete_clips(ids);
+    }
+
+    fn delete_clips(&mut self, ids: Vec<u64>) {
         let before = self.timeline.clone();
         for id in ids {
             if let Some(r) = self.timeline.find(id).filter(|r| !self.locked_track(*r)) {
@@ -365,7 +431,7 @@ impl CutlineApp {
         }
     }
 
-    fn run_action(&mut self, action: ClipAction, id: u64) {
+    fn run_action(&mut self, ctx: &egui::Context, action: ClipAction, id: u64) {
         let Some(r) = self.timeline.find(id) else {
             return;
         };
@@ -378,6 +444,11 @@ impl CutlineApp {
                 if self.timeline.split(r, self.player.time(), 1.0 / self.fps()) {
                     self.history.record(&before);
                 }
+            }
+            // The right-clicked clip is always part of the selection.
+            ClipAction::Cut => self.cut_selected(ctx),
+            ClipAction::Copy => {
+                self.copy_selected(ctx);
             }
             ClipAction::Delete => {
                 self.history.record(&self.timeline);
@@ -407,9 +478,16 @@ impl CutlineApp {
         }
     }
 
-    pub(crate) fn handle_timeline_output(&mut self, out: crate::timeline::Output) {
+    pub(crate) fn handle_timeline_output(
+        &mut self,
+        ctx: &egui::Context,
+        out: crate::timeline::Output,
+    ) {
         if let Some((action, id)) = out.action {
-            self.run_action(action, id);
+            self.run_action(ctx, action, id);
+        }
+        if out.paste {
+            self.paste();
         }
         self.ensure_canvas();
         self.player.set_scrubbing(out.scrubbing);
@@ -454,6 +532,8 @@ impl CutlineApp {
 
     pub(crate) fn scene(&self) -> Scene {
         let mut timeline = self.timeline.clone();
+        // Typing a note must not make the player redraw or restart sound.
+        timeline.markers.clear();
         // While cropping, show the whole frame so the crop box can grow back out.
         if let Some(c) = self
             .crop_mode
@@ -464,7 +544,11 @@ impl CutlineApp {
         }
         Scene {
             timeline,
-            proxies: self.proxies.active(),
+            proxies: if self.quality.uses_proxies() {
+                self.proxies.active()
+            } else {
+                Default::default()
+            },
             canvas: self.canvas.map_or((1920, 1080), |c| c.size()),
             background: self.background,
         }
@@ -588,6 +672,7 @@ impl CutlineApp {
         self.media = media;
         self.missing = missing;
         self.history.clear();
+        self.copied = Copied::default();
         self.view = TimelineView::default();
         self.project_path = file.origin;
         self.saved = self.state();
@@ -608,6 +693,7 @@ impl CutlineApp {
         self.media.clear();
         self.missing.clear();
         self.history.clear();
+        self.copied = Copied::default();
         self.view = TimelineView::default();
         self.project_path = None;
         self.saved = self.state();
@@ -629,6 +715,8 @@ impl CutlineApp {
         if found > 0 {
             self.history.record(&self.timeline);
             self.timeline = loaded.file.timeline;
+            // Copies still point at the old location.
+            self.copied = Copied::default();
             self.media = loaded.media;
         }
     }
@@ -714,12 +802,22 @@ impl CutlineApp {
                 A::ToEnd => self.player.seek(self.timeline.duration()),
                 A::Split => self.split(),
                 A::Delete => self.delete_selected(),
+                A::Cut => self.cut_selected(ctx),
+                A::Copy => {
+                    self.copy_selected(ctx);
+                }
+                A::Paste => self.paste(),
                 A::Detach => {
                     if let Some(r) = self.selected().filter(|r| !self.locked_track(*r)) {
                         self.detach_audio(r);
                     }
                 }
                 A::AddText => self.add_text(),
+                A::AddMarker => {
+                    self.add_marker();
+                    // The key's own letter must not land in the note.
+                    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(_))));
+                }
                 A::MarkIn => {
                     self.view.mark_in = Some(t);
                     if self.view.mark_out.is_some_and(|o| o <= t) {
@@ -763,7 +861,8 @@ impl CutlineApp {
         use crate::shortcuts::{Action, Combo};
         // Listening for a key: take the first press (Esc cancels).
         if let Some(action) = self.capture {
-            let pressed = ctx.input(|i| {
+            let pressed = ctx.input_mut(|i| {
+                crate::shortcuts::clipboard_to_keys(&mut i.events);
                 i.events.iter().find_map(|e| match e {
                     egui::Event::Key {
                         key,
@@ -958,8 +1057,10 @@ impl CutlineApp {
     }
 
     pub(crate) fn upload_preview_frame(&mut self, ctx: &egui::Context) {
-        if let Some(frame) = self.player.frame.lock().unwrap().take() {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
+        let frame = self.player.frame.lock().unwrap().take();
+        if let Some(frame) = frame {
+            // The canvas is always opaque, so there is no alpha to multiply.
+            let image = egui::ColorImage::from_rgba_premultiplied(
                 [frame.image.width, frame.image.height],
                 &frame.image.pixels,
             );
@@ -1044,6 +1145,7 @@ impl eframe::App for CutlineApp {
         self.maybe_commit_edit(ctx);
         self.sync_scene();
         self.view.prune(&self.timeline);
+        self.view.can_paste = !self.copied.is_empty();
         if self.crop_mode.is_some() && self.crop_mode != self.view.selected {
             self.crop_mode = None;
         }

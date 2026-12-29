@@ -25,18 +25,27 @@ videos are never touched.
   Long, high-bitrate recordings (like 2-hour OBS 1440p60 files) open quickly.
 - Big recordings get a light 540p proxy in the background, so the preview plays smoothly.
   Export always uses the originals. Turn proxies off or clear them in the Project panel.
+- Pick the preview quality next to the player controls, from 360p up to full resolution.
+  Auto is the smoothest. Exports aren't affected.
 - Timeline with a main track, overlay video tracks (picture-in-picture) and audio tracks.
   Drag files from the media bin onto any track.
-- Split, trim by dragging clip edges, move clips between tracks, detach audio, delete.
+- Split, trim or stretch by dragging clip edges (text and images can be any length), move clips between tracks, detach audio, delete.
   Edges snap to other clips and the playhead.
+- Cut or copy clips and paste them at the playhead, in as many spots as you want.
 - Select several files or clips by dragging a box around them, or with Ctrl/Shift-click.
   Drag any selected clip to move the whole selection together.
+- Markers: click Marker (or press M) to mark the moment at the playhead and type a note, like
+  "somebody laughing". Notes show on the timeline. Click a marker to jump to it and edit its
+  note, or drag it to move it. Markers stay with their moment when you cut the video.
 - Hide, mute or lock each track.
 - Unlimited undo and redo.
 
 **Clips and canvas**
-- Move, resize, flip and fade clips in the side panel, or drag them in the preview and scroll
-  over them to resize.
+- Move, resize, flip and fade clips in the side panel, or right in the preview: drag a clip to
+  move it, drag an edge to change just its width or height, drag a corner (or scroll) to resize
+  it in proportion. Hold Shift on a corner to resize freely.
+- Align a clip to the left, right, top, bottom or center with one click. Dragging snaps to the
+  same places.
 - Crop from a clip's right-click menu, with handles right on the preview.
 - Volume, fade in and fade out per clip, with waveforms on the timeline.
 - Speed from 0.25× to 4× per clip. The sound keeps its normal pitch.
@@ -79,8 +88,11 @@ videos are never touched.
 | Home / End | Go to start / end |
 | S | Split at the playhead |
 | Delete | Delete selected clips |
+| Ctrl+X / Ctrl+C | Cut / copy selected clips |
+| Ctrl+V | Paste at the playhead, as many times as you like |
 | Ctrl+D | Detach audio |
 | T | Add text |
+| M | Add a marker with a note |
 | I / O | Mark in / out (Alt+X clears them) |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
 | Ctrl+S / Ctrl+Shift+S | Save / save as |

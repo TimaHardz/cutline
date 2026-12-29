@@ -10,7 +10,7 @@ use egui::{
 };
 
 use crate::app::CutlineApp;
-use crate::model::{ClipRef, Timeline, TrackKind};
+use crate::model::{AlignTo, ClipRef, Timeline, TrackKind};
 use crate::probe::{self, MediaInfo};
 use crate::theme;
 
@@ -124,6 +124,7 @@ enum Icon {
     Scissors,
     Undo,
     Redo,
+    Marker,
 }
 
 fn paint_icon(p: &egui::Painter, c: egui::Pos2, icon: Icon, s: f32, color: Color32) {
@@ -180,6 +181,18 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, icon: Icon, s: f32, color: Color
                 line,
             );
         }
+        Icon::Marker => {
+            // A flag on a pole.
+            let pole = Stroke::new((s * 0.12).max(1.4), color);
+            let x = c.x - s * 0.34;
+            p.line_segment([pos2(x, c.y - s * 0.5), pos2(x, c.y + s * 0.5)], pole);
+            let flag = vec![
+                pos2(x, c.y - s * 0.48),
+                pos2(c.x + s * 0.48, c.y - s * 0.16),
+                pos2(x, c.y + s * 0.16),
+            ];
+            p.add(PathShape::convex_polygon(flag, color, Stroke::NONE));
+        }
         Icon::Undo | Icon::Redo => {
             let dir = if matches!(icon, Icon::Redo) {
                 -1.0
@@ -206,6 +219,162 @@ fn paint_icon(p: &egui::Painter, c: egui::Pos2, icon: Icon, s: f32, color: Color
             p.add(PathShape::convex_polygon(head, color, Stroke::NONE));
         }
     }
+}
+
+/// A drag of the selected clip's frame in the preview.
+#[derive(Clone)]
+struct FrameDrag {
+    /// Edges being dragged: bits for left, top, right, bottom; 0 = move.
+    grab: u8,
+    from: egui::Pos2,
+    /// The clip as it was when the drag started.
+    clip: crate::model::Clip,
+}
+
+fn resize_cursor(grab: u8) -> egui::CursorIcon {
+    match grab {
+        0 => egui::CursorIcon::Move,
+        1 | 4 => egui::CursorIcon::ResizeHorizontal,
+        2 | 8 => egui::CursorIcon::ResizeVertical,
+        3 | 12 => egui::CursorIcon::ResizeNwSe,
+        _ => egui::CursorIcon::ResizeNeSw,
+    }
+}
+
+/// Which edges of a frame the pointer is on (bits as in `FrameDrag`).
+fn frame_grab(r: Rect, p: egui::Pos2) -> u8 {
+    const OUT: f32 = 8.0;
+    if !r.expand(OUT).contains(p) {
+        return 0;
+    }
+    // Small frames keep room in the middle for moving them.
+    let (ix, iy) = (OUT.min(r.width() / 4.0), OUT.min(r.height() / 4.0));
+    let mut g = 0;
+    if p.x < r.left() + ix {
+        g |= 1;
+    } else if p.x > r.right() - ix {
+        g |= 4;
+    }
+    if p.y < r.top() + iy {
+        g |= 2;
+    } else if p.y > r.bottom() - iy {
+        g |= 8;
+    }
+    g
+}
+
+/// The frame (x, y, w, h) after dragging the `grab` edges of `start` by `by`
+/// canvas pixels. Corners keep the proportions unless `free`. Dragged edges
+/// within `snap` of a canvas side or centre line stick to it.
+fn drag_frame(
+    start: [f32; 4],
+    grab: u8,
+    by: egui::Vec2,
+    canvas: (u32, u32),
+    snap: f32,
+    free: bool,
+) -> [f32; 4] {
+    const MIN: f32 = 8.0;
+    let size = [canvas.0 as f32, canvas.1 as f32];
+    let by = [by.x, by.y];
+    // How far to nudge the closest of `(position, line)` onto its line.
+    let nudge = |pairs: &[(f32, f32)]| {
+        pairs
+            .iter()
+            .map(|(at, line)| line - at)
+            .filter(|d| d.abs() < snap)
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+    };
+    let mut out = start;
+    if grab == 0 {
+        for i in 0..2 {
+            let (at, len, c) = (start[i] + by[i], start[i + 2], size[i]);
+            let lines = [(at, 0.0), (at + len / 2.0, c / 2.0), (at + len, c)];
+            out[i] = at + nudge(&lines).unwrap_or(0.0);
+        }
+        return out;
+    }
+    // New length along each dragged axis.
+    let mut len = [None; 2];
+    let mut snapped = [false; 2];
+    for i in 0..2 {
+        let (low, high) = (grab & (1 << i) != 0, grab & (4 << i) != 0);
+        if !low && !high {
+            continue;
+        }
+        let edge = if low {
+            start[i]
+        } else {
+            start[i] + start[i + 2]
+        } + by[i];
+        let stick = nudge(&[(edge, 0.0), (edge, size[i] / 2.0), (edge, size[i])]);
+        snapped[i] = stick.is_some();
+        let edge = edge + stick.unwrap_or(0.0);
+        let l = if low {
+            start[i] + start[i + 2] - edge
+        } else {
+            edge - start[i]
+        };
+        len[i] = Some(l.max(MIN));
+    }
+    if let ([Some(w), Some(h)], false) = (len, free) {
+        let (w0, h0) = (start[2], start[3]);
+        let k = match snapped {
+            [true, _] => w / w0,
+            [_, true] => h / h0,
+            // The point on the diagonal nearest to the pointer.
+            _ => (w * w0 + h * h0) / (w0 * w0 + h0 * h0),
+        };
+        let k = k.max(MIN / w0.min(h0).max(MIN));
+        len = [Some(w0 * k), Some(h0 * k)];
+    }
+    for i in 0..2 {
+        if let Some(l) = len[i] {
+            if grab & (1 << i) != 0 {
+                out[i] = start[i] + start[i + 2] - l;
+            }
+            out[i + 2] = l;
+        }
+    }
+    out
+}
+
+/// Small square button that lines the clip up with a canvas side or middle.
+fn align_button(ui: &mut egui::Ui, to: AlignTo) -> egui::Response {
+    let (hint, across, pos) = match to {
+        AlignTo::Left => ("Align left", true, -1.0),
+        AlignTo::CenterX => ("Center horizontally", true, 0.0),
+        AlignTo::Right => ("Align right", true, 1.0),
+        AlignTo::Top => ("Align top", false, -1.0),
+        AlignTo::CenterY => ("Center vertically", false, 0.0),
+        AlignTo::Bottom => ("Align bottom", false, 1.0),
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 24.0), Sense::click());
+    let hot = ui.is_enabled() && resp.hovered();
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, theme::bg(if hot { 2 } else { 3 }));
+    let color = Color32::from_gray(if ui.is_enabled() { 220 } else { 110 });
+    // A line for the canvas side and two bars lined up with it.
+    let turn = |along: f32, side: f32| {
+        rect.center()
+            + if across {
+                vec2(along, side)
+            } else {
+                vec2(side, along)
+            }
+    };
+    let line = pos * 6.5;
+    p.line_segment([turn(line, -7.0), turn(line, 7.0)], Stroke::new(1.5, color));
+    for (len, side) in [(10.0, -3.0), (6.0, 3.0)] {
+        let mid = line - pos * (2.0 + len / 2.0);
+        let bar = Rect::from_two_pos(
+            turn(mid - len / 2.0, side - 1.75),
+            turn(mid + len / 2.0, side + 1.75),
+        );
+        p.rect_filled(bar, 1.0, color);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
 }
 
 /// Toolbar button with a drawn icon and an optional label.
@@ -361,7 +530,9 @@ impl CutlineApp {
     pub(crate) fn media_bin(&mut self, ui: &mut egui::Ui) {
         for m in &self.media {
             self.thumbs.request(m);
-            self.proxies.request(m);
+            if self.quality.uses_proxies() {
+                self.proxies.request(m);
+            }
         }
         ui.horizontal(|ui| {
             section_title(ui, "Media");
@@ -623,7 +794,10 @@ impl CutlineApp {
                 Rect::from_min_size(thumb.left_top() + vec2(6.0, 6.0), g.size() + vec2(8.0, 4.0));
             p.rect_filled(badge, 4.0, Color32::from_black_alpha(170));
             p.galley(badge.min + vec2(4.0, 2.0), g, Color32::WHITE);
-        } else if self.proxies.is_ready(&m.path) && self.proxies.enabled {
+        } else if self.proxies.is_ready(&m.path)
+            && self.proxies.enabled
+            && self.quality.uses_proxies()
+        {
             let g = p.layout_no_wrap("PROXY".into(), FontId::proportional(9.0), Color32::BLACK);
             let badge =
                 Rect::from_min_size(thumb.left_top() + vec2(6.0, 6.0), g.size() + vec2(8.0, 4.0));
@@ -706,6 +880,16 @@ impl CutlineApp {
         let area = Rect::from_min_size(ui.cursor().min, avail);
         let rect = Rect::from_center_size(area.center(), vec2(cw * scale, ch * scale));
         let resp = ui.allocate_rect(area, Sense::click_and_drag());
+        // While a panel is being dragged the picture just stretches; it is
+        // redrawn at its new size on release.
+        let screen = if ui.input(|i| i.pointer.any_down()) {
+            self.preview_px
+        } else {
+            let px = rect.size() * ui.ctx().pixels_per_point();
+            (px.x.round() as u32, px.y.round() as u32)
+        };
+        self.preview_px = screen;
+        self.player.set_view(self.quality, screen);
         let p = ui.painter();
         let [r, g, b] = self.background;
         p.rect_filled(rect, 6.0, Color32::from_rgb(r, g, b));
@@ -755,22 +939,15 @@ impl CutlineApp {
             FontId::monospace(12.0),
             Color32::from_gray(120),
         );
+        let controls = Rect::from_center_size(bar.center(), vec2(5.0 * 40.0, 44.0));
         if let Some(c) = self.canvas {
-            p.text(
-                bar.right_center(),
-                Align2::RIGHT_CENTER,
-                format!(
-                    "{} · {}×{} · {:.0} fps",
-                    crate::project::aspect_label(c.size()),
-                    c.width,
-                    c.height,
-                    c.fps
-                ),
-                FontId::proportional(12.0),
-                Color32::from_gray(120),
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_max(controls.right_top(), bar.max))
+                    .layout(Layout::right_to_left(Align::Center)),
+                |ui| self.quality_picker(ui, c),
             );
         }
-        let controls = Rect::from_center_size(bar.center(), vec2(5.0 * 40.0, 44.0));
         let mut seek = None;
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -809,8 +986,43 @@ impl CutlineApp {
         }
     }
 
+    /// How sharp the preview is, at the right of the player bar.
+    fn quality_picker(&mut self, ui: &mut egui::Ui, canvas: crate::project::Canvas) {
+        use crate::player::Quality;
+        let size = canvas.size();
+        let current = self.quality.on(size);
+        let mut pick = None;
+        theme::menu_button(ui, &format!("{} ▾", current.label()), |ui| {
+            for q in Quality::ALL.into_iter().filter(|q| q.on(size) == *q) {
+                let note = match q {
+                    Quality::Auto => "smoothest".to_string(),
+                    Quality::Full => format!("{}×{}", size.0, size.1),
+                    _ => String::new(),
+                };
+                let item = egui::Button::selectable(q == current, q.label()).shortcut_text(note);
+                if ui.add(item).clicked() {
+                    pick = Some(q);
+                }
+            }
+            pick.is_some()
+        })
+        .on_hover_text(format!(
+            "Preview quality. Exports always use full quality.\nProject: {} · {}×{} · {:.0} fps",
+            crate::project::aspect_label(size),
+            size.0,
+            size.1,
+            canvas.fps
+        ));
+        if let Some(q) = pick.filter(|q| *q != self.quality) {
+            self.quality = q;
+            q.save();
+        }
+    }
+
     /// Click a layer in the preview to select it, drag to move it, scroll
     /// over it to resize. Moving snaps to the canvas centre lines.
+    /// Dragging an edge changes just the width or height and a corner keeps
+    /// the proportions; both snap, and moving also snaps to the canvas sides.
     fn preview_edit(
         &mut self,
         ui: &mut egui::Ui,
@@ -824,33 +1036,39 @@ impl CutlineApp {
             return;
         }
         let t = self.player.time();
-        let to_screen = |r: [f32; 4]| {
-            Rect::from_min_size(
-                rect.min + vec2(r[0], r[1]) * scale,
-                vec2(r[2], r[3]) * scale,
-            )
-        };
         let layers: Vec<(u64, Rect)> = self
             .timeline
             .video_layers_at(t)
             .iter()
             .filter_map(|c| {
-                let v = c.media.video.as_ref()?;
-                let pl = c.transform.placement((v.width, v.height), canvas);
-                Some((c.id, to_screen(pl.visible)))
+                let [x, y, w, h] = c.frame(canvas)?;
+                let min = rect.min + vec2(x, y) * scale;
+                Some((c.id, Rect::from_min_size(min, vec2(w, h) * scale)))
             })
             .collect();
-        let selected_rect = self
-            .view
-            .selected
-            .and_then(|id| layers.iter().find(|(i, _)| *i == id))
-            .map(|(_, r)| *r);
+        let rect_of = |id: Option<u64>| {
+            let (_, r) = layers.iter().find(|(i, _)| Some(*i) == id)?;
+            Some(*r)
+        };
+        let editable = |app: &Self| {
+            app.selected()
+                .filter(|r| r.kind == TrackKind::Video && !app.locked_track(*r))
+        };
 
+        // Where the button went down, not where the drag was recognised.
+        let press = ui
+            .input(|i| i.pointer.press_origin())
+            .or(resp.interact_pointer_pos());
+        let mut grabbed = 0;
         if resp.clicked() || resp.drag_started() {
-            if let Some(pos) = resp.interact_pointer_pos() {
+            if let Some(pos) = press {
+                let current = rect_of(self.view.selected);
+                if editable(self).is_some() {
+                    grabbed = current.map_or(0, |r| frame_grab(r, pos));
+                }
                 // Keep the current selection when pressing inside it, so a
                 // layer under another one can still be dragged.
-                if !selected_rect.is_some_and(|r| r.contains(pos)) {
+                if grabbed == 0 && !current.is_some_and(|r| r.contains(pos)) {
                     let hit = layers
                         .iter()
                         .rev()
@@ -860,86 +1078,125 @@ impl CutlineApp {
                 }
             }
         }
-        let Some(r) = self
-            .selected()
-            .filter(|r| r.kind == TrackKind::Video && !self.locked_track(*r))
-        else {
+        let (Some(r), Some(sel_rect)) = (editable(self), rect_of(self.view.selected)) else {
             return;
         };
-        let Some(sel_rect) = self
-            .view
-            .selected
-            .and_then(|id| layers.iter().find(|(i, _)| *i == id))
-            .map(|(_, r)| *r)
-        else {
+        let Some(clip) = self.timeline.get(r).cloned() else {
             return;
         };
         let before = self.timeline.clone();
-        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
-        let raw_id = resp.id.with("drag_raw");
+        let state_id = resp.id.with("frame_drag");
         if resp.drag_started() {
-            if let Some(c) = self.timeline.get(r) {
-                ui.data_mut(|d| d.insert_temp(raw_id, (c.transform.x, c.transform.y)));
+            if let Some(from) = press {
+                let start = FrameDrag {
+                    grab: grabbed,
+                    from,
+                    clip: clip.clone(),
+                };
+                ui.data_mut(|d| d.insert_temp(state_id, start));
             }
         }
-        let mut guides = (false, false);
-        if resp.dragged() {
-            let d = resp.drag_delta() / scale;
-            let (mut x, mut y): (f32, f32) = ui.data(|dd| dd.get_temp(raw_id)).unwrap_or_default();
-            x += d.x / cw;
-            y += d.y / ch;
-            ui.data_mut(|dd| dd.insert_temp(raw_id, (x, y)));
-            // Snap to the centre lines within 6 screen pixels.
-            let snap_x = 6.0 / (scale * cw);
-            let snap_y = 6.0 / (scale * ch);
-            if x.abs() < snap_x {
-                x = 0.0;
-                guides.0 = true;
+        let drag: Option<FrameDrag> = ui.data(|d| d.get_temp(state_id));
+        let mut shown = sel_rect;
+        let mut dragging = None;
+        if let (true, Some(drag), Some(pos)) = (
+            resp.dragged(),
+            drag.filter(|d| d.clip.id == clip.id),
+            resp.interact_pointer_pos(),
+        ) {
+            if let Some(start) = drag.clip.frame(canvas) {
+                dragging = Some(drag.grab);
+                let free = ui.input(|i| i.modifiers.shift);
+                let by = (pos - drag.from) / scale;
+                // Snap within 6 screen pixels.
+                let to = drag_frame(start, drag.grab, by, canvas, 6.0 / scale, free);
+                let mut moved = drag.clip.clone();
+                moved.set_frame(canvas, to);
+                if let Some([x, y, w, h]) = moved.frame(canvas) {
+                    let min = rect.min + vec2(x, y) * scale;
+                    shown = Rect::from_min_size(min, vec2(w, h) * scale);
+                }
+                if let Some(c) = self.timeline.get_mut(r) {
+                    c.transform = moved.transform;
+                }
+                ui.ctx().set_cursor_icon(match drag.grab {
+                    0 => egui::CursorIcon::Grabbing,
+                    g => resize_cursor(g),
+                });
             }
-            if y.abs() < snap_y {
-                y = 0.0;
-                guides.1 = true;
-            }
-            if let Some(c) = self.timeline.get_mut(r) {
-                c.transform.x = x;
-                c.transform.y = y;
-            }
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        } else if resp.hovered() {
-            let (scroll, pointer) = ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.hover_pos()));
-            if pointer.is_some_and(|p| sel_rect.contains(p)) {
+        } else if let Some(pos) = resp.hover_pos() {
+            let grab = frame_grab(sel_rect, pos);
+            if grab != 0 {
+                ui.ctx().set_cursor_icon(resize_cursor(grab));
+            } else if sel_rect.contains(pos) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-                if scroll != 0.0 {
-                    if let Some(c) = self.timeline.get_mut(r) {
-                        c.transform.scale =
-                            (c.transform.scale * (1.0 + scroll * 0.0015)).clamp(0.05, 10.0);
-                    }
+            }
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 && sel_rect.contains(pos) {
+                if let Some(c) = self.timeline.get_mut(r) {
+                    c.transform.scale =
+                        (c.transform.scale * (1.0 + scroll * 0.0015)).clamp(0.05, 10.0);
                 }
             }
         }
+        if resp.drag_stopped() {
+            ui.data_mut(|d| d.remove::<FrameDrag>(state_id));
+        }
         self.track_edit(before);
 
-        let p = ui.painter().with_clip_rect(rect.expand(4.0));
-        let guide = Stroke::new(1.0, theme::accent().gamma_multiply(0.8));
-        if guides.0 {
-            p.vline(rect.center().x, rect.y_range(), guide);
+        // The frame may reach past the canvas; keep its handles visible there.
+        let p = ui.painter().with_clip_rect(resp.rect.expand(4.0));
+        if let Some(grab) = dragging {
+            // A line wherever a dragged edge touches a canvas side or centre line.
+            let guide = Stroke::new(1.0, theme::accent().gamma_multiply(0.8));
+            let lines = |lo: f32, hi: f32, frame: egui::Rangef, bits: u8| {
+                let mid = (lo + hi) / 2.0;
+                let mut out = vec![];
+                let mut check = |at: f32, line: f32| {
+                    if (at - line).abs() < 0.25 {
+                        out.push(line);
+                    }
+                };
+                if grab == 0 {
+                    check(frame.min, lo);
+                    check(frame.center(), mid);
+                    check(frame.max, hi);
+                }
+                for (bit, at) in [(1, frame.min), (4, frame.max)] {
+                    if bits & bit != 0 {
+                        for line in [lo, mid, hi] {
+                            check(at, line);
+                        }
+                    }
+                }
+                out
+            };
+            for x in lines(rect.left(), rect.right(), shown.x_range(), grab) {
+                p.vline(x, rect.y_range(), guide);
+            }
+            for y in lines(rect.top(), rect.bottom(), shown.y_range(), grab >> 1) {
+                p.hline(rect.x_range(), y, guide);
+            }
         }
-        if guides.1 {
-            p.hline(rect.x_range(), rect.center().y, guide);
-        }
-        p.rect_stroke(
-            sel_rect,
-            0.0,
-            Stroke::new(1.5, theme::accent()),
-            StrokeKind::Outside,
-        );
-        for c in [
-            sel_rect.left_top(),
-            sel_rect.right_top(),
-            sel_rect.left_bottom(),
-            sel_rect.right_bottom(),
+        let accent = theme::accent();
+        p.rect_stroke(shown, 0.0, Stroke::new(1.5, accent), StrokeKind::Outside);
+        for (c, size, room) in [
+            (shown.center_top(), vec2(18.0, 5.0), shown.width()),
+            (shown.center_bottom(), vec2(18.0, 5.0), shown.width()),
+            (shown.left_center(), vec2(5.0, 18.0), shown.height()),
+            (shown.right_center(), vec2(5.0, 18.0), shown.height()),
         ] {
-            p.circle_filled(c, 4.0, theme::accent());
+            if room > 40.0 {
+                p.rect_filled(Rect::from_center_size(c, size), 2.0, accent);
+            }
+        }
+        for c in [
+            shown.left_top(),
+            shown.right_top(),
+            shown.left_bottom(),
+            shown.right_bottom(),
+        ] {
+            p.circle_filled(c, 4.0, accent);
         }
     }
 
@@ -1016,13 +1273,6 @@ impl CutlineApp {
             }
             Some(g)
         };
-        let cursor_for = |g: u8| match g {
-            0 => egui::CursorIcon::Move,
-            1 | 4 => egui::CursorIcon::ResizeHorizontal,
-            2 | 8 => egui::CursorIcon::ResizeVertical,
-            3 | 12 => egui::CursorIcon::ResizeNwSe,
-            _ => egui::CursorIcon::ResizeNeSw,
-        };
         let state_id = resp.id.with("crop_drag");
         if resp.drag_started() {
             // Where the button went down, not where the drag was recognised.
@@ -1039,7 +1289,7 @@ impl CutlineApp {
         if let (true, Some((g, start, from)), Some(p)) =
             (resp.dragged(), dragging, resp.interact_pointer_pos())
         {
-            ui.ctx().set_cursor_icon(cursor_for(g));
+            ui.ctx().set_cursor_icon(resize_cursor(g));
             let dx = (p.x - from.x) / full.width().max(1.0);
             let dy = (p.y - from.y) / full.height().max(1.0);
             const MIN: f32 = 0.05;
@@ -1066,7 +1316,7 @@ impl CutlineApp {
                 clip.transform.crop = to_screen(c);
             }
         } else if let Some(g) = resp.hover_pos().and_then(grab_at) {
-            ui.ctx().set_cursor_icon(cursor_for(g));
+            ui.ctx().set_cursor_icon(resize_cursor(g));
         }
         if resp.drag_stopped() {
             ui.data_mut(|d| d.remove::<(u8, [f32; 4], egui::Pos2)>(state_id));
@@ -1230,8 +1480,12 @@ impl CutlineApp {
                     (first(Action::PlayPause), "Play / pause"),
                     (first(Action::Split), "Split at playhead"),
                     (first(Action::Delete), "Delete clip"),
+                    (first(Action::Cut), "Cut clip"),
+                    (first(Action::Copy), "Copy clip"),
+                    (first(Action::Paste), "Paste at playhead"),
                     (first(Action::Detach), "Detach audio"),
                     (first(Action::AddText), "Add text"),
+                    (first(Action::AddMarker), "Add marker"),
                     (
                         pair(Action::FrameBack, Action::FrameForward),
                         "Step one frame",
@@ -1338,6 +1592,7 @@ impl CutlineApp {
                         .clicked()
                     {
                         tr.scale = 1.0;
+                        tr.stretch = [1.0; 2];
                         tr.x = 0.0;
                         tr.y = 0.0;
                     }
@@ -1347,6 +1602,7 @@ impl CutlineApp {
                         .clicked()
                     {
                         tr.scale = tr.fill_scale(src, canvas);
+                        tr.stretch = [1.0; 2];
                         tr.x = 0.0;
                         tr.y = 0.0;
                     }
@@ -1354,7 +1610,29 @@ impl CutlineApp {
                         *tr = Default::default();
                     }
                 });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for to in [
+                        AlignTo::Left,
+                        AlignTo::CenterX,
+                        AlignTo::Right,
+                        AlignTo::Top,
+                        AlignTo::CenterY,
+                        AlignTo::Bottom,
+                    ] {
+                        if to == AlignTo::Top {
+                            ui.add_space(6.0);
+                        }
+                        if align_button(ui, to).clicked() {
+                            clip.align(canvas, to);
+                        }
+                    }
+                });
                 ui.add_space(4.0);
+                let frame = clip.frame(canvas);
+                let mut resized = None;
+                let tr = &mut clip.transform;
                 egui::Grid::new("transform")
                     .num_columns(2)
                     .spacing([10.0, 6.0])
@@ -1388,6 +1666,28 @@ impl CutlineApp {
                             }
                         });
                         ui.end_row();
+                        if let Some([x, y, w, h]) = frame {
+                            field_label(ui, "Size");
+                            ui.horizontal(|ui| {
+                                let (mut nw, mut nh) = (w, h);
+                                let side = |v, prefix, max| {
+                                    egui::DragValue::new(v)
+                                        .speed(2.0)
+                                        .prefix(prefix)
+                                        .max_decimals(0)
+                                        .range(8.0..=max)
+                                        .clamp_existing_to_range(false)
+                                };
+                                let a = ui.add(side(&mut nw, "W ", cw * 10.0));
+                                let b = ui.add(side(&mut nh, "H ", ch * 10.0));
+                                if a.changed() || b.changed() {
+                                    // Grow from the middle.
+                                    resized =
+                                        Some([x + (w - nw) / 2.0, y + (h - nh) / 2.0, nw, nh]);
+                                }
+                            });
+                            ui.end_row();
+                        }
                         field_label(ui, "Scale");
                         percent_slider(ui, &mut tr.scale, 0.05..=4.0);
                         ui.end_row();
@@ -1401,6 +1701,9 @@ impl CutlineApp {
                         });
                         ui.end_row();
                     });
+                if let Some(to) = resized {
+                    clip.set_frame(canvas, to);
+                }
                 ui.add_space(10.0);
             }
 
@@ -1649,10 +1952,14 @@ impl CutlineApp {
         }
         ui.add_space(10.0);
         sub_title(ui, "Preview");
-        ui.add(theme::toggle(&mut self.proxies.enabled, "Use proxies"))
-            .on_hover_text(
-                "Big recordings get a light 540p copy for smooth editing.\nExport always uses the originals.",
-            );
+        ui.add_enabled(
+            self.quality.uses_proxies(),
+            theme::toggle(&mut self.proxies.enabled, "Use proxies"),
+        )
+        .on_hover_text(
+            "Big recordings get a light 540p copy for smooth editing.\nExport always uses the originals.",
+        )
+        .on_disabled_hover_text("Proxies are only used when the preview quality is Auto or 360p.");
         let working = self.proxies.working.len();
         let note = if working > 0 {
             format!(
@@ -1716,6 +2023,18 @@ impl CutlineApp {
                 // The first clip added (often a long recording) is shown whole.
                 let first_clip = self.timeline_was_empty && !self.timeline.is_empty();
                 self.timeline_was_empty = self.timeline.is_empty();
+                let key = self.shortcuts.text(crate::shortcuts::Action::AddMarker);
+                let hint = if key.is_empty() {
+                    "Mark this moment and add a note".to_string()
+                } else {
+                    format!("Mark this moment and add a note ({key})")
+                };
+                let marker = ui.add_enabled_ui(!self.timeline.is_empty(), |ui| {
+                    tool_button(ui, Icon::Marker, "Marker", &hint)
+                });
+                if marker.inner.clicked() {
+                    self.add_marker();
+                }
                 if ui
                     .button("Fit")
                     .on_hover_text("Show the whole timeline")
@@ -1750,7 +2069,59 @@ impl CutlineApp {
             fps,
             &self.thumbs,
         );
-        self.handle_timeline_output(out);
+        self.handle_timeline_output(ui.ctx(), out);
+        self.marker_popup(ui.ctx());
+    }
+
+    /// The note of the marker being edited, in a small box above its flag.
+    fn marker_popup(&mut self, ctx: &egui::Context) {
+        let Some((id, at, opened)) = self.view.editing_marker() else {
+            return;
+        };
+        let before = self.timeline.clone();
+        let Some(marker) = self.timeline.markers.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        let mut close = false;
+        let mut delete = false;
+        let area = egui::Area::new(egui::Id::unique("marker_note"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(at)
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(probe::format_duration(marker.t))
+                                .strong()
+                                .color(theme::marker()),
+                        );
+                        let note = ui.add(
+                            egui::TextEdit::singleline(&mut marker.note)
+                                .id_salt(("marker_note", id))
+                                .desired_width(220.0)
+                                .hint_text("Add a note"),
+                        );
+                        if opened {
+                            note.request_focus();
+                        }
+                        // Enter and Esc both leave the text box.
+                        close = note.lost_focus()
+                            && ui.input(|i| {
+                                i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)
+                            });
+                        delete = ui.button("🗑").on_hover_text("Delete this marker").clicked();
+                    });
+                });
+            });
+        if delete {
+            self.timeline.remove_marker(id);
+        }
+        if delete || close || (!opened && area.response.clicked_elsewhere()) {
+            self.view.close_marker();
+        }
+        self.track_edit(before);
     }
 
     pub(crate) fn handle_drops(&mut self, ctx: &egui::Context) {
@@ -2097,4 +2468,59 @@ pub fn timecode(t: f64, fps: f64) -> String {
         s % 60,
         frames
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CANVAS: (u32, u32) = (1000, 500);
+    const START: [f32; 4] = [100.0, 100.0, 400.0, 200.0];
+
+    fn drag(grab: u8, dx: f32, dy: f32, free: bool) -> [f32; 4] {
+        drag_frame(START, grab, vec2(dx, dy), CANVAS, 10.0, free)
+    }
+
+    #[test]
+    fn edges_change_one_side_only() {
+        assert_eq!(drag(4, 50.0, 99.0, false), [100.0, 100.0, 450.0, 200.0]);
+        assert_eq!(drag(1, 50.0, 99.0, false), [150.0, 100.0, 350.0, 200.0]);
+        assert_eq!(drag(2, 99.0, 50.0, false), [100.0, 150.0, 400.0, 150.0]);
+        assert_eq!(drag(8, 99.0, 50.0, false), [100.0, 100.0, 400.0, 250.0]);
+        // Pulled past the opposite edge: stops at the smallest size.
+        assert_eq!(drag(1, 900.0, 0.0, false), [492.0, 100.0, 8.0, 200.0]);
+    }
+
+    #[test]
+    fn corners_keep_proportions_unless_free() {
+        let f = drag(12, 100.0, 50.0, false);
+        assert!((f[2] / f[3] - 2.0).abs() < 1e-3 && f[2] > 400.0, "{f:?}");
+        let f = drag(3, 60.0, 30.0, false);
+        assert!((f[0] + f[2] - 500.0).abs() < 1e-3 && (f[1] + f[3] - 300.0).abs() < 1e-3);
+        assert_eq!(drag(12, 100.0, -30.0, true), [100.0, 100.0, 500.0, 170.0]);
+    }
+
+    #[test]
+    fn moving_and_resizing_snap_to_canvas_lines() {
+        // Move: left side, right side and bottom.
+        assert_eq!(drag(0, -95.0, 40.0, false), [0.0, 140.0, 400.0, 200.0]);
+        assert_eq!(drag(0, 493.0, 207.0, false), [600.0, 300.0, 400.0, 200.0]);
+        // Centre lines, and nothing when far from every line.
+        assert_eq!(drag(0, 204.0, 46.0, false), [300.0, 150.0, 400.0, 200.0]);
+        assert_eq!(drag(0, 30.0, 20.0, false), [130.0, 120.0, 400.0, 200.0]);
+        // Resize: right edge to the canvas side.
+        assert_eq!(drag(4, 495.0, 0.0, false), [100.0, 100.0, 900.0, 200.0]);
+    }
+
+    #[test]
+    fn handles_are_found_on_small_and_large_frames() {
+        let r = Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 100.0));
+        assert_eq!(frame_grab(r, pos2(97.0, 150.0)), 1);
+        assert_eq!(frame_grab(r, pos2(200.0, 203.0)), 8);
+        assert_eq!(frame_grab(r, pos2(303.0, 98.0)), 6);
+        assert_eq!(frame_grab(r, pos2(200.0, 150.0)), 0);
+        assert_eq!(frame_grab(r, pos2(80.0, 150.0)), 0);
+        let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(12.0, 12.0));
+        assert_eq!(frame_grab(tiny, tiny.center()), 0);
+    }
 }

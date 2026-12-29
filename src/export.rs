@@ -1024,6 +1024,10 @@ mod tests {
     use super::*;
     use crate::probe;
 
+    /// `kill_all` stops every tracked FFmpeg, so its test must not overlap the
+    /// tests that export: they share this lock, it takes it alone.
+    static EXPORTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     #[test]
     fn size_formula_matches_spec_example() {
         // 60 s at 8 Mbps + 192 kbps = 61.44 MB before overhead.
@@ -1056,6 +1060,7 @@ mod tests {
     /// Real end-to-end export with the system ffmpeg, checking the size prediction.
     #[test]
     fn exports_two_cuts_within_size_estimate() {
+        let _shared = EXPORTS.read().unwrap_or_else(|e| e.into_inner());
         // If a stage hangs (seen on Windows CI), say which one instead of
         // stalling the whole run.
         static STAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1279,6 +1284,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn kill_all_stops_tracked_processes() {
+        let _alone = EXPORTS.write().unwrap_or_else(|e| e.into_inner());
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         track(child.id());
         let started = std::time::Instant::now();
@@ -1307,6 +1313,7 @@ mod tests {
     /// Text, colour, a cross-fade and picture fades, end to end.
     #[test]
     fn exports_text_colour_and_crossfade() {
+        let _shared = EXPORTS.read().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("cutline-look-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("src.mp4");
@@ -1412,6 +1419,77 @@ mod tests {
         // Fading out to black at the very end.
         let end = pixel(4.95, 20, 170);
         assert!(end.iter().all(|&c| c < 60), "end fade: {end:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A clip stretched out of proportion and aligned to the bottom right
+    /// lands exactly where its frame says.
+    #[test]
+    fn exports_stretched_frames_in_place() {
+        let _shared = EXPORTS.read().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("cutline-frame-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let white = dir.join("white.png");
+        let img = crate::decode::RgbaFrame {
+            width: 64,
+            height: 64,
+            pixels: vec![255; 64 * 64 * 4],
+        };
+        crate::text::write_png(&img, &white).unwrap();
+        ffmpeg_next::init().unwrap();
+        let media = std::sync::Arc::new(probe::probe(&white).unwrap());
+        let canvas = (320, 180);
+        let mut timeline = Timeline::default();
+        timeline.append(media);
+        let clip = &mut timeline.video[0].clips[0];
+        clip.src_out = 0.5;
+        clip.set_frame(canvas, [10.0, 10.0, 200.0, 40.0]);
+        clip.align(canvas, crate::model::AlignTo::Right);
+        clip.align(canvas, crate::model::AlignTo::Bottom);
+        timeline.normalize();
+        let job = Job {
+            timeline,
+            canvas,
+            background: [0, 0, 0],
+        };
+        let settings = Settings {
+            format: Format::Mp4,
+            height: 180,
+            fps: 30.0,
+            encoder: Encoder::X264,
+            speed: Speed::Fast,
+            size: SizeMode::Quality(Quality::High),
+            two_pass: false,
+            audio_kbps: 128,
+        };
+        let out = dir.join("frame.mp4");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        run(
+            &job,
+            &settings,
+            &out,
+            &tx,
+            &egui::Context::default(),
+            &AtomicBool::new(false),
+            &Mutex::new(None),
+        )
+        .unwrap_or_else(|e| panic!("{e}\n{}", LAST_ARGS.lock().unwrap()));
+        let raw = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-i"])
+            .arg(&out)
+            .args(["-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap()
+            .stdout;
+        assert_eq!(raw.len(), 320 * 180);
+        let lit = |x: usize, y: usize| raw[y * 320 + x] > 128;
+        // The frame covers x 120..320 and y 140..180.
+        for (x, y) in [(123, 143), (318, 143), (123, 178), (318, 178)] {
+            assert!(lit(x, y), "inside at {x},{y}");
+        }
+        for (x, y) in [(116, 160), (220, 136), (10, 10)] {
+            assert!(!lit(x, y), "outside at {x},{y}");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 }

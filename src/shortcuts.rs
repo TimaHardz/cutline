@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use egui::{Key, Modifiers};
+use egui::{Event, Key, Modifiers};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -20,8 +20,12 @@ pub enum Action {
     ToEnd,
     Split,
     Delete,
+    Cut,
+    Copy,
+    Paste,
     Detach,
     AddText,
+    AddMarker,
     MarkIn,
     MarkOut,
     ClearMarks,
@@ -34,7 +38,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 22] = [
+    pub const ALL: [Action; 26] = [
         Action::PlayPause,
         Action::Play,
         Action::Back5,
@@ -46,8 +50,12 @@ impl Action {
         Action::ToEnd,
         Action::Split,
         Action::Delete,
+        Action::Cut,
+        Action::Copy,
+        Action::Paste,
         Action::Detach,
         Action::AddText,
+        Action::AddMarker,
         Action::MarkIn,
         Action::MarkOut,
         Action::ClearMarks,
@@ -72,8 +80,12 @@ impl Action {
             Action::ToEnd => "Go to end",
             Action::Split => "Split at playhead",
             Action::Delete => "Delete clip",
+            Action::Cut => "Cut clip",
+            Action::Copy => "Copy clip",
+            Action::Paste => "Paste at playhead",
             Action::Detach => "Detach audio",
             Action::AddText => "Add text",
+            Action::AddMarker => "Add marker",
             Action::MarkIn => "Mark in",
             Action::MarkOut => "Mark out",
             Action::ClearMarks => "Clear marks",
@@ -99,8 +111,12 @@ impl Action {
             Action::ToEnd => &["End"],
             Action::Split => &["S"],
             Action::Delete => &["Delete", "Backspace"],
+            Action::Cut => &["Ctrl+X"],
+            Action::Copy => &["Ctrl+C"],
+            Action::Paste => &["Ctrl+V"],
             Action::Detach => &["Ctrl+D"],
             Action::AddText => &["T"],
+            Action::AddMarker => &["M"],
             Action::MarkIn => &["I"],
             Action::MarkOut => &["O"],
             Action::ClearMarks => &["Alt+X"],
@@ -233,6 +249,27 @@ impl Default for Shortcuts {
     }
 }
 
+/// The window layer reports Ctrl+X, Ctrl+C and Ctrl+V as clipboard events
+/// instead of keys. Turns them back into keys so they work like any shortcut.
+/// Only for when no text field has the keyboard.
+pub fn clipboard_to_keys(events: &mut [Event]) {
+    for e in events {
+        let key = match e {
+            Event::Cut => Key::X,
+            Event::Copy => Key::C,
+            Event::Paste(_) | Event::PasteImage(_) => Key::V,
+            _ => continue,
+        };
+        *e = Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+        };
+    }
+}
+
 fn file() -> Option<PathBuf> {
     crate::project::autosave_path().map(|p| p.with_file_name("shortcuts.json"))
 }
@@ -240,16 +277,27 @@ fn file() -> Option<PathBuf> {
 impl Shortcuts {
     /// Saved shortcuts; actions missing from the file keep their defaults.
     pub fn load() -> Self {
-        let mut out = Self::default();
         let saved: Option<BTreeMap<Action, Vec<String>>> = file()
             .and_then(|f| std::fs::read(f).ok())
             .and_then(|b| serde_json::from_slice(&b).ok());
-        for (action, combos) in saved.unwrap_or_default() {
-            out.map.insert(
-                action,
-                combos.iter().filter_map(|s| Combo::parse(s)).collect(),
-            );
+        Self::with_saved(saved.unwrap_or_default())
+    }
+
+    fn with_saved(saved: BTreeMap<Action, Vec<String>>) -> Self {
+        let mut out = Self::default();
+        let saved: BTreeMap<Action, Vec<Combo>> = saved
+            .into_iter()
+            .map(|(a, cs)| (a, cs.iter().filter_map(|s| Combo::parse(s)).collect()))
+            .collect();
+        // An action added by an update must not share a key the user already
+        // gave to something else.
+        let taken: Vec<Combo> = saved.values().flatten().copied().collect();
+        for (a, cs) in out.map.iter_mut() {
+            if !saved.contains_key(a) {
+                cs.retain(|c| !taken.contains(c));
+            }
         }
+        out.map.extend(saved);
         out
     }
 
@@ -306,6 +354,7 @@ impl Shortcuts {
         all.sort_by_key(|(_, c)| std::cmp::Reverse(c.weight()));
         let mut out = Vec::new();
         ctx.input_mut(|i| {
+            clipboard_to_keys(&mut i.events);
             for (a, c) in all {
                 if i.consume_key(c.modifiers(), c.key) && !out.contains(&a) {
                     out.push(a);
@@ -332,6 +381,29 @@ mod tests {
         let d = Shortcuts::default();
         for a in Action::ALL {
             assert_eq!(d.get(a).len(), a.defaults().len(), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn new_actions_dont_steal_saved_keys() {
+        let saved = BTreeMap::from([(Action::Split, vec!["M".to_string()])]);
+        let s = Shortcuts::with_saved(saved);
+        assert_eq!(s.get(Action::Split), &[Combo::parse("M").unwrap()]);
+        assert!(s.get(Action::AddMarker).is_empty());
+        assert_eq!(s.get(Action::Undo).len(), 1);
+    }
+
+    #[test]
+    fn clipboard_events_trigger_shortcuts() {
+        let ctx = egui::Context::default();
+        let s = Shortcuts::default();
+        for (event, action) in [
+            (Event::Cut, Action::Cut),
+            (Event::Copy, Action::Copy),
+            (Event::Paste("x".into()), Action::Paste),
+        ] {
+            ctx.input_mut(|i| i.events = vec![event]);
+            assert_eq!(s.pressed(&ctx), [action]);
         }
     }
 

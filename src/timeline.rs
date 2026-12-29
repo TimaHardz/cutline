@@ -4,6 +4,8 @@
 //! another track of the same kind, or above the top row for a new track);
 //! drag a clip edge to trim; drag on the ruler or empty space to scrub; drop
 //! files from the media bin onto a row. Edges snap to other clips and the playhead.
+//! Marker flags sit under the ruler: click one to go there and edit its note,
+//! drag it to move it.
 
 use std::sync::Arc;
 
@@ -15,6 +17,10 @@ use crate::theme;
 use crate::thumbs::Thumbnails;
 
 const RULER_H: f32 = 24.0;
+/// Marker flags, in the space between the ruler and the first track.
+const FLAG_H: f32 = 15.0;
+const FLAG_MIN_W: f32 = 10.0;
+const FLAG_MAX_W: f32 = 180.0;
 const VIDEO_H: f32 = 58.0;
 const AUDIO_H: f32 = 40.0;
 const ROW_GAP: f32 = 4.0;
@@ -39,8 +45,13 @@ enum Drag {
     Trim {
         id: u64,
         edge: Edge,
+        /// Source out point (right edge) or source length (left edge) at the start.
         orig: f64,
-        start_x: f32,
+        /// Timeline time under the pointer at the start.
+        start_t: f64,
+        /// Where the playhead was. It follows the edge during the drag, so
+        /// snapping to where it is now would hold the edge in place.
+        playhead: f64,
     },
     Move {
         id: u64,
@@ -73,6 +84,14 @@ pub struct TimelineView {
     pub mark_out: Option<f64>,
     drag: Option<Drag>,
     context_clip: Option<u64>,
+    /// Marker whose note is open for editing.
+    marker_open: Option<u64>,
+    /// It was opened since the note box was last drawn.
+    marker_opened_now: bool,
+    /// Top of its flag on screen.
+    marker_pos: Option<Pos2>,
+    /// Something was copied, so the menus offer Paste.
+    pub can_paste: bool,
 }
 
 impl Default for TimelineView {
@@ -86,6 +105,10 @@ impl Default for TimelineView {
             mark_out: None,
             drag: None,
             context_clip: None,
+            marker_open: None,
+            marker_opened_now: false,
+            marker_pos: None,
+            can_paste: false,
         }
     }
 }
@@ -97,11 +120,15 @@ pub struct Output {
     pub scrubbing: bool,
     /// A context-menu action the app should run on a clip.
     pub action: Option<(ClipAction, u64)>,
+    /// Paste was picked from a menu.
+    pub paste: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ClipAction {
     Split,
+    Cut,
+    Copy,
     Delete,
     DetachAudio,
     ToggleAudio,
@@ -119,6 +146,23 @@ impl TimelineView {
     pub fn select(&mut self, id: Option<u64>) {
         self.selected = id;
         self.group.clear();
+    }
+
+    pub fn edit_marker(&mut self, id: u64) {
+        self.marker_open = Some(id);
+        self.marker_opened_now = true;
+    }
+
+    pub fn close_marker(&mut self) {
+        self.marker_open = None;
+    }
+
+    /// The marker being edited, where its flag is, and whether it was opened
+    /// just now.
+    pub fn editing_marker(&mut self) -> Option<(u64, Pos2, bool)> {
+        let id = self.marker_open?;
+        let at = self.marker_pos?;
+        Some((id, at, std::mem::take(&mut self.marker_opened_now)))
     }
 
     /// The marked range, if both marks are set and in order.
@@ -167,6 +211,10 @@ impl TimelineView {
                 Some(self.group.remove(0))
             };
         }
+        let open = self.marker_open;
+        if open.is_some_and(|id| timeline.markers.iter().all(|m| m.id != id)) {
+            self.marker_open = None;
+        }
     }
 
     pub fn fit(&mut self, duration: f64, width: f32) {
@@ -197,7 +245,8 @@ impl TimelineView {
         let area = Rect::from_min_max(Pos2::new(rect.left() + HEADER_W, rect.top()), rect.max);
 
         // Zoom (Ctrl+wheel) around the pointer; scroll sideways with the wheel.
-        if resp.hovered() {
+        // (Not `hovered`: a marker flag under the pointer would block it.)
+        if resp.contains_pointer() {
             let (scroll, zoom_delta, pointer) =
                 ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos()));
             if zoom_delta != 1.0 {
@@ -264,7 +313,14 @@ impl TimelineView {
         }
 
         // Clips.
-        let pointer = resp.hover_pos();
+        // A drag only counts as one after the pointer has moved a few pixels,
+        // so what it grabbed is what was under the pointer at the press.
+        let press = resp
+            .drag_started()
+            .then(|| ui.input(|i| i.pointer.press_origin()))
+            .flatten();
+        let pointer = press.or_else(|| resp.hover_pos());
+        let mut hover_rank = u8::MAX;
         let mut hover_edge: Option<(u64, Edge)> = None;
         let mut hover_clip: Option<(u64, TrackKind)> = None;
         // Dragging one clip of a multi-selection moves the whole selection.
@@ -306,12 +362,14 @@ impl TimelineView {
                 );
                 if let Some(p) = pointer {
                     if lane.y_range().contains(p.y) && p.x >= area.left() && !track.locked {
-                        if (p.x - r.left()).abs() < EDGE_GRAB_PX {
-                            hover_edge = Some((clip.id, Edge::Left));
-                        } else if (p.x - r.right()).abs() < EDGE_GRAB_PX && hover_edge.is_none() {
-                            hover_edge = Some((clip.id, Edge::Right));
-                        } else if r.contains(p) {
-                            hover_clip = Some((clip.id, row.kind));
+                        if let Some((hit, rank)) = hit_clip(r.x_range(), p.x) {
+                            if rank < hover_rank {
+                                hover_rank = rank;
+                                (hover_edge, hover_clip) = match hit {
+                                    Hit::Edge(e) => (Some((clip.id, e)), None),
+                                    Hit::Body => (None, Some((clip.id, row.kind))),
+                                };
+                            }
                         }
                     }
                 }
@@ -334,7 +392,7 @@ impl TimelineView {
             self.drag = None;
         }
         if resp.drag_started() {
-            let p = resp.interact_pointer_pos().unwrap_or_default();
+            let p = press.or(resp.interact_pointer_pos()).unwrap_or_default();
             let on_ruler = p.y < rect.top() + RULER_H + 14.0;
             self.drag = Some(if on_ruler || p.x < area.left() {
                 Drag::Scrub
@@ -343,7 +401,7 @@ impl TimelineView {
                 self.select(Some(id));
                 let c = timeline.get(timeline.find(id).unwrap()).unwrap();
                 let orig = if edge == Edge::Left {
-                    c.src_in
+                    c.src_duration()
                 } else {
                     c.src_out
                 };
@@ -351,7 +409,8 @@ impl TimelineView {
                     id,
                     edge,
                     orig,
-                    start_x: p.x,
+                    start_t: t_of(p.x),
+                    playhead,
                 }
             } else if let Some((id, kind)) = hover_clip {
                 if !self.is_selected(id) {
@@ -395,23 +454,49 @@ impl TimelineView {
                         id,
                         edge,
                         orig,
-                        start_x,
+                        start_t,
+                        playhead,
                     }) => {
+                        // Past either side, scroll so a clip can be stretched
+                        // further than what is on screen.
+                        let mut x = p.x;
+                        let dt = ui.input(|i| i.stable_dt).min(0.05) as f64;
+                        let speed = visible * 0.5 * dt;
+                        if x > area.right() {
+                            x = area.right();
+                            self.offset =
+                                (self.offset + speed).min((duration - visible * 0.5).max(0.0));
+                            ui.ctx().request_repaint();
+                        } else if x < area.left() && self.offset > 0.0 {
+                            x = area.left();
+                            self.offset = (self.offset - speed).max(0.0);
+                            ui.ctx().request_repaint();
+                        }
+                        let pointer_t = self.offset + ((x - area.left()) / zoom) as f64;
                         if let Some(r) = timeline.find(*id) {
-                            let mut delta = ((p.x - *start_x) / zoom) as f64;
+                            let mut delta = pointer_t - *start_t;
                             // Snap the moving edge to other edges and the playhead.
                             let c = timeline.get(r).unwrap();
                             // Pointer movement is timeline time; trims are in source time.
                             delta *= c.speed;
-                            let edge_t = c.start + (*orig + delta - c.src_in) / c.speed;
+                            let target = |delta: f64| match edge {
+                                Edge::Left => c.src_out - (*orig - delta),
+                                Edge::Right => *orig + delta,
+                            };
+                            let edge_t = c.start + (target(delta) - c.src_in) / c.speed;
                             if let Some(s) =
-                                snap(edge_t, &timeline.edges(Some(*id)), playhead, zoom)
+                                snap(edge_t, &trim_edges(timeline, r, *edge), *playhead, zoom)
+                                    .filter(|_| {
+                                        // The main track closes up, so its left edges never move.
+                                        *edge == Edge::Right || !Timeline::is_main(r.kind, r.track)
+                                    })
                             {
                                 delta += (s - edge_t) * c.speed;
                             }
+                            let to = target(delta);
                             match edge {
-                                Edge::Left => timeline.trim_start(r, *orig + delta, min_len),
-                                Edge::Right => timeline.trim_end(r, *orig + delta, min_len),
+                                Edge::Left => timeline.trim_start(r, to, min_len),
+                                Edge::Right => timeline.trim_end(r, to, min_len),
                             }
                             let c = timeline.get(timeline.find(*id).unwrap()).unwrap();
                             out.seek = Some(match edge {
@@ -593,6 +678,13 @@ impl TimelineView {
                 }
             }
         }
+        let can_paste = self.can_paste;
+        let paste_item = |ui: &mut egui::Ui, out: &mut Output| {
+            if can_paste && ui.button("📋 Paste at playhead").clicked() {
+                out.paste = true;
+                ui.close();
+            }
+        };
         if let Some(id) = self.context_clip {
             let clip = timeline.find(id).and_then(|r| timeline.get(r)).cloned();
             resp.context_menu(|ui| {
@@ -601,6 +693,15 @@ impl TimelineView {
                     out.action = Some((ClipAction::Split, id));
                     ui.close();
                 }
+                if ui.button("✂ Cut").clicked() {
+                    out.action = Some((ClipAction::Cut, id));
+                    ui.close();
+                }
+                if ui.button("🗐 Copy").clicked() {
+                    out.action = Some((ClipAction::Copy, id));
+                    ui.close();
+                }
+                paste_item(ui, &mut out);
                 let on_video = timeline
                     .find(id)
                     .is_some_and(|r| r.kind == TrackKind::Video);
@@ -636,6 +737,8 @@ impl TimelineView {
                     ui.close();
                 }
             });
+        } else if can_paste {
+            resp.context_menu(|ui| paste_item(ui, &mut out));
         }
 
         // Files dragged in from the media bin (one or several).
@@ -726,6 +829,10 @@ impl TimelineView {
             }
         }
 
+        if let Some(t) = self.show_markers(ui, &painter, area, timeline, history, playhead) {
+            out.seek = Some(t);
+        }
+
         // Playhead: a line with a rounded handle on the ruler.
         let x = x_of(playhead);
         if area.x_range().contains(x) {
@@ -749,6 +856,129 @@ impl TimelineView {
         }
         out.scrubbing = matches!(self.drag, Some(Drag::Scrub));
         out
+    }
+
+    /// Marker flags with their notes. Returns a time to seek to when one is
+    /// clicked.
+    fn show_markers(
+        &mut self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        area: Rect,
+        timeline: &mut Timeline,
+        history: &mut History,
+        playhead: f64,
+    ) -> Option<f64> {
+        let mut seek = None;
+        let painter = painter.with_clip_rect(area);
+        let color = theme::marker();
+        let top = area.top() + RULER_H + 1.0;
+        let x_of = |t: f64| area.left() + ((t - self.offset) as f32) * self.zoom;
+        let mut markers = timeline.markers.clone();
+        markers.sort_by(|a, b| a.t.total_cmp(&b.t));
+        let mut open_pos = None;
+        let mut opened = None;
+        for (i, m) in markers.iter().enumerate() {
+            let x = x_of(m.t);
+            // The note is cut short where the next flag starts.
+            let next = markers.get(i + 1).map_or(f32::INFINITY, |n| x_of(n.t));
+            let room = (next - x - 1.0).clamp(FLAG_MIN_W, FLAG_MAX_W);
+            if self.marker_open == Some(m.id) {
+                open_pos = Some(Pos2::new(
+                    x.clamp(area.left(), area.right()),
+                    area.top() - 2.0,
+                ));
+            }
+            if x > area.right() || x + room < area.left() {
+                continue;
+            }
+            let mut flag = Rect::from_min_size(Pos2::new(x, top), Vec2::new(FLAG_MIN_W, FLAG_H));
+            let mut text = None;
+            if !m.note.is_empty() && room > 24.0 {
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    m.note.clone(),
+                    FontId::proportional(10.5),
+                    Color32::from_gray(20),
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(room - 10.0);
+                let galley = painter.layout_job(job);
+                flag.set_width(galley.size().x + 10.0);
+                text = Some(galley);
+            }
+
+            let hit = flag.intersect(area);
+            let resp = ui
+                .interact(
+                    hit,
+                    ui.scope_id().with(("marker", m.id)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if resp.drag_started() {
+                history.record(timeline);
+            }
+            if resp.dragged() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    // Keep the flag under the point where it was grabbed.
+                    let grab = ui
+                        .input(|i| i.pointer.press_origin())
+                        .map_or(0.0, |o| o.x - resp.rect.left());
+                    let id = resp.id.with("grab");
+                    let grab = if resp.drag_started() {
+                        ui.data_mut(|d| d.insert_temp(id, grab));
+                        grab
+                    } else {
+                        ui.data(|d| d.get_temp(id)).unwrap_or(0.0)
+                    };
+                    let t = self.offset + ((p.x - grab - area.left()) / self.zoom) as f64;
+                    let t = snap(t, &timeline.edges(None), playhead, self.zoom).unwrap_or(t);
+                    timeline.move_marker(m.id, t.clamp(0.0, timeline.duration()));
+                }
+            }
+            if resp.clicked() {
+                seek = Some(m.t);
+                opened = Some(m.id);
+            }
+
+            let active = resp.hovered() || resp.dragged() || self.marker_open == Some(m.id);
+            let fill = if active {
+                color
+            } else {
+                color.gamma_multiply(0.85)
+            };
+            painter.vline(
+                x,
+                top..=area.bottom(),
+                Stroke::new(1.0, color.gamma_multiply(if active { 0.9 } else { 0.45 })),
+            );
+            let round = egui::CornerRadius {
+                nw: 0,
+                ne: 4,
+                sw: 0,
+                se: 4,
+            };
+            painter.rect_filled(flag, round, fill);
+            if let Some(g) = text {
+                let y = flag.center().y - g.size().y / 2.0;
+                painter.galley(Pos2::new(x + 5.0, y), g, Color32::from_gray(20));
+            }
+            if !resp.dragged() && self.marker_open != Some(m.id) {
+                let time = crate::probe::format_duration(m.t);
+                resp.on_hover_text(if m.note.is_empty() {
+                    time
+                } else {
+                    format!("{time}  {}", m.note)
+                });
+            }
+        }
+        self.marker_pos = open_pos;
+        if let Some(id) = opened {
+            self.edit_marker(id);
+            // The note box appears once the flag's place is known, next frame.
+            self.marker_pos = None;
+            ui.ctx().request_repaint();
+        }
+        seek
     }
 
     fn track_header(
@@ -1109,6 +1339,50 @@ fn row_for(rows: &[Row], kind: TrackKind, y: f32, timeline: &Timeline) -> usize 
     }
 }
 
+enum Hit {
+    Edge(Edge),
+    Body,
+}
+
+/// What of a clip spanning `span` is at `x`, with a rank (lower wins) for
+/// choosing between neighbours: the clip under the pointer comes first, so
+/// both edges at a cut can be grabbed.
+fn hit_clip(span: egui::Rangef, x: f32) -> Option<(Hit, u8)> {
+    let (l, r) = ((x - span.min).abs(), (x - span.max).abs());
+    let (edge, dist) = if l < r {
+        (Edge::Left, l)
+    } else {
+        (Edge::Right, r)
+    };
+    if span.contains(x) {
+        // Leave the middle of a short clip free for moving it.
+        if dist < EDGE_GRAB_PX.min(span.span() / 3.0) {
+            Some((Hit::Edge(edge), 0))
+        } else {
+            Some((Hit::Body, 1))
+        }
+    } else {
+        (dist < EDGE_GRAB_PX).then(|| (Hit::Edge(edge), 2 + dist as u8))
+    }
+}
+
+/// Times a trimmed edge can snap to. Later clips on the main track move
+/// along with the edge, so they are left out.
+fn trim_edges(timeline: &Timeline, r: ClipRef, edge: Edge) -> Vec<f64> {
+    let id = timeline.get(r).map(|c| c.id);
+    if edge == Edge::Left || !Timeline::is_main(r.kind, r.track) {
+        return timeline.edges(id);
+    }
+    let later = &timeline.video[0].clips[r.clip..];
+    let mut out = vec![0.0];
+    for c in timeline.all_clips() {
+        if !later.iter().any(|l| l.id == c.id) {
+            out.extend([c.start, c.end()]);
+        }
+    }
+    out
+}
+
 fn snap(t: f64, edges: &[f64], playhead: f64, zoom: f32) -> Option<f64> {
     let limit = (SNAP_PX / zoom) as f64;
     edges
@@ -1168,5 +1442,174 @@ mod tests {
         assert_eq!(snap(10.03, &[0.0, 10.0, 10.1], 50.0, 100.0), Some(10.0));
         assert_eq!(snap(10.5, &[0.0, 10.0], 50.0, 100.0), None);
         assert_eq!(snap(49.99, &[0.0], 50.0, 100.0), Some(50.0));
+    }
+
+    /// Drives the real widget with a mouse, with the playhead following
+    /// seeks like it does in the app.
+    struct Mouse {
+        ctx: egui::Context,
+        thumbs: Thumbnails,
+        view: TimelineView,
+        history: History,
+        playhead: f64,
+        time: f64,
+        left: f32,
+    }
+
+    impl Mouse {
+        fn new(timeline: &mut Timeline) -> Self {
+            let ctx = egui::Context::default();
+            let mut m = Self {
+                thumbs: Thumbnails::new(ctx.clone()),
+                ctx,
+                view: TimelineView::default(),
+                history: History::default(),
+                playhead: 0.0,
+                time: 0.0,
+                left: 0.0,
+            };
+            m.frame(timeline, vec![]);
+            m
+        }
+
+        fn frame(&mut self, timeline: &mut Timeline, events: Vec<egui::Event>) {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 300.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let ctx = self.ctx.clone();
+            let mut full = ctx.run_ui(input, |ui| {
+                self.left = ui.available_rect_before_wrap().left() + HEADER_W;
+                let out = self.view.show(
+                    ui,
+                    timeline,
+                    &mut self.history,
+                    self.playhead,
+                    false,
+                    30.0,
+                    &self.thumbs,
+                );
+                if let Some(t) = out.seek {
+                    self.playhead = t;
+                }
+            });
+            full.textures_delta.clear();
+        }
+
+        /// Presses `nudge` pixels from time `at` on the video row `row` (from the
+        /// top), and moves by `dx` pixels, `step` at a time.
+        fn drag(&mut self, tl: &mut Timeline, row: usize, at: f64, nudge: f32, dx: f32, step: f32) {
+            let y = RULER_H + 18.0 + (VIDEO_H + ROW_GAP) * row as f32 + VIDEO_H / 2.0;
+            let mut pos = Pos2::new(self.left + at as f32 * self.view.zoom + nudge, y);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(tl, vec![egui::Event::PointerMoved(pos)]);
+            self.frame(tl, vec![button(pos, true)]);
+            let n = (dx.abs() / step).round() as i32;
+            for _ in 0..n {
+                pos.x += dx / n as f32;
+                self.frame(tl, vec![egui::Event::PointerMoved(pos)]);
+            }
+            // Holding still must not move the edge.
+            for _ in 0..5 {
+                self.frame(tl, vec![]);
+            }
+            self.frame(tl, vec![button(pos, false)]);
+            self.frame(tl, vec![]);
+        }
+    }
+
+    fn text(start: f64) -> Clip {
+        let mut c = Clip::new_text((1920, 1080), Default::default());
+        c.start = start;
+        c
+    }
+
+    fn span(t: &Timeline, id: u64) -> (f64, f64) {
+        let c = t.get(t.find(id).unwrap()).unwrap();
+        ((c.start * 1e3).round() / 1e3, (c.end() * 1e3).round() / 1e3)
+    }
+
+    /// A 5 s text at 10 s on the overlay track.
+    fn one_text() -> (Timeline, u64) {
+        let mut t = Timeline::default();
+        let c = text(10.0);
+        let id = c.id;
+        t.place_clip(c, TrackKind::Video, 1);
+        (t, id)
+    }
+
+    // 40 pixels are one second.
+    #[test]
+    fn text_edges_stretch_at_any_mouse_speed() {
+        for step in [1.0, 3.0, 10.0, 60.0] {
+            for nudge in [-5.0, 0.0, 5.0] {
+                let (mut t, id) = one_text();
+                let mut m = Mouse::new(&mut t);
+                m.drag(&mut t, 0, 15.0, nudge, 120.0, step);
+                assert_eq!(span(&t, id), (10.0, 18.0), "right, {step} {nudge}");
+                m.drag(&mut t, 0, 10.0, nudge, -120.0, step);
+                assert_eq!(span(&t, id), (7.0, 18.0), "left, {step} {nudge}");
+                m.drag(&mut t, 0, 18.0, nudge, -60.0, step);
+                assert_eq!(span(&t, id), (7.0, 16.5), "shorter, {step} {nudge}");
+                assert!(m.history.undo(&mut t));
+                assert_eq!(span(&t, id), (7.0, 18.0), "one undo per drag");
+            }
+        }
+    }
+
+    #[test]
+    fn stretching_past_the_window_scrolls() {
+        let (mut t, id) = one_text();
+        let mut m = Mouse::new(&mut t);
+        // The window ends at about 27 s; two seconds of frames past its edge.
+        m.drag(&mut t, 0, 15.0, 0.0, 720.0, 6.0);
+        let (start, end) = span(&t, id);
+        assert!(start == 10.0 && end > 28.0, "{start} {end}");
+        assert!(m.view.offset > 0.0);
+    }
+
+    #[test]
+    fn main_track_text_stretches_next_to_other_clips() {
+        for step in [1.0, 60.0] {
+            let mut t = Timeline::default();
+            for _ in 0..3 {
+                t.place_clip(text(0.0), TrackKind::Video, 0);
+            }
+            let ids: Vec<u64> = t.video[0].clips.iter().map(|c| c.id).collect();
+            let mut m = Mouse::new(&mut t);
+            // Just left of the cut is the first clip's right edge.
+            m.drag(&mut t, 0, 5.0, -3.0, 50.0, step);
+            assert_eq!(span(&t, ids[0]), (0.0, 6.25));
+            assert_eq!(span(&t, ids[1]), (6.25, 11.25));
+            // Just right of it is the second clip's left edge.
+            m.drag(&mut t, 0, 6.25, 3.0, -50.0, step);
+            assert_eq!(span(&t, ids[1]), (6.25, 12.5));
+            m.drag(&mut t, 0, 6.25, 3.0, 50.0, step);
+            assert_eq!(span(&t, ids[1]), (6.25, 11.25));
+            assert_eq!(span(&t, ids[2]), (11.25, 16.25));
+        }
+    }
+
+    #[test]
+    fn stretching_snaps_to_the_playhead_and_stops_at_neighbours() {
+        let (mut t, id) = one_text();
+        t.place_clip(text(20.0), TrackKind::Video, 1);
+        let mut m = Mouse::new(&mut t);
+        m.playhead = 17.0;
+        m.drag(&mut t, 0, 15.0, 0.0, 77.0, 1.0);
+        assert_eq!(span(&t, id), (10.0, 17.0));
+        m.drag(&mut t, 0, 17.0, 0.0, 400.0, 10.0);
+        assert_eq!(span(&t, id), (10.0, 20.0));
+        // The middle still moves the clip.
+        m.drag(&mut t, 0, 15.0, 0.0, -100.0, 10.0);
+        assert_eq!(span(&t, id), (7.5, 17.5));
     }
 }
