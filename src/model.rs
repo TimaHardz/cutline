@@ -36,6 +36,9 @@ pub struct Transform {
     pub y: f32,
     /// 1.0 = fit inside the canvas.
     pub scale: f32,
+    /// Extra width and height factors, for frames resized freely by an edge.
+    /// Equal values keep the source's proportions.
+    pub stretch: [f32; 2],
     pub opacity: f32,
     /// Crop from each side as a fraction of the source: left, top, right, bottom.
     pub crop: [f32; 4],
@@ -49,6 +52,7 @@ impl Default for Transform {
             x: 0.0,
             y: 0.0,
             scale: 1.0,
+            stretch: [1.0; 2],
             opacity: 1.0,
             crop: [0.0; 4],
             flip_h: false,
@@ -162,8 +166,9 @@ impl Transform {
         let vis_h = sh * (1.0 - t - b).max(0.01);
         // "Fit" uses the cropped size, so cropping zooms in like CapCut.
         let fit = (cw / vis_w).min(ch / vis_h) * self.scale;
-        let (fw, fh) = (sw * fit, sh * fit);
-        let (vw, vh) = (vis_w * fit, vis_h * fit);
+        let (kx, ky) = (fit * self.stretch[0], fit * self.stretch[1]);
+        let (fw, fh) = (sw * kx, sh * ky);
+        let (vw, vh) = (vis_w * kx, vis_h * ky);
         let vx = cw / 2.0 + self.x * cw - vw / 2.0;
         let vy = ch / 2.0 + self.y * ch - vh / 2.0;
         // Flipping mirrors which side the crop comes from.
@@ -175,7 +180,7 @@ impl Transform {
         }
     }
 
-    /// Scale that makes the clip cover the whole canvas.
+    /// Scale that makes the clip, in its own proportions, cover the whole canvas.
     pub fn fill_scale(&self, src: (u32, u32), canvas: (u32, u32)) -> f32 {
         let [l, t, r, b] = self.crop;
         let vis_w = src.0 as f32 * (1.0 - l - r).max(0.01);
@@ -185,6 +190,22 @@ impl Transform {
         fill / fit
     }
 }
+
+/// Where to line a clip's frame up on the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignTo {
+    Left,
+    CenterX,
+    Right,
+    Top,
+    CenterY,
+    Bottom,
+}
+
+/// Smallest side of a frame in canvas pixels, and the largest as a multiple
+/// of the canvas.
+const MIN_FRAME_PX: f32 = 8.0;
+const MAX_FRAME: f32 = 10.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
@@ -277,6 +298,70 @@ impl Clip {
 
     pub fn is_text(&self) -> bool {
         self.text.is_some()
+    }
+
+    /// The clip's frame on the canvas: x, y, w, h in canvas pixels. For text
+    /// this hugs the words, not the canvas-sized layer they are drawn on.
+    pub fn frame(&self, canvas: (u32, u32)) -> Option<[f32; 4]> {
+        let v = self.media.video.as_ref()?;
+        let p = self.transform.placement((v.width, v.height), canvas);
+        let Some(style) = &self.text else {
+            return Some(p.visible);
+        };
+        let (kw, kh) = crate::text::extent(style, canvas);
+        let [fx, fy, fw, fh] = p.full;
+        let [vx, vy, vw, vh] = p.visible;
+        let x0 = (fx + fw * (1.0 - kw) / 2.0).max(vx);
+        let y0 = (fy + fh * (1.0 - kh) / 2.0).max(vy);
+        let x1 = (fx + fw * (1.0 + kw) / 2.0).min(vx + vw);
+        let y1 = (fy + fh * (1.0 + kh) / 2.0).min(vy + vh);
+        // Cropped down to nothing: fall back to the layer itself.
+        if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+            return Some(p.visible);
+        }
+        Some([x0, y0, x1 - x0, y1 - y0])
+    }
+
+    /// Moves and resizes the clip so its frame becomes `to` (x, y, w, h).
+    /// Width and height are independent; the picture stretches to fit.
+    pub fn set_frame(&mut self, canvas: (u32, u32), to: [f32; 4]) {
+        let Some(from) = self.frame(canvas) else {
+            return;
+        };
+        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+        let kx = to[2].clamp(MIN_FRAME_PX, cw * MAX_FRAME) / from[2];
+        let ky = to[3].clamp(MIN_FRAME_PX, ch * MAX_FRAME) / from[3];
+        let tr = &mut self.transform;
+        if to[2..] == from[2..] {
+            // Only moving: leave the size exactly as it is.
+        } else if (kx - ky).abs() < 1e-4 {
+            tr.scale *= kx;
+        } else {
+            tr.stretch[0] *= kx;
+            tr.stretch[1] *= ky;
+        }
+        if let Some(now) = self.frame(canvas) {
+            self.transform.x += (to[0] - now[0]) / cw;
+            self.transform.y += (to[1] - now[1]) / ch;
+        }
+    }
+
+    /// Moves the clip so its frame touches a side of the canvas or sits in
+    /// the middle, without changing the other direction.
+    pub fn align(&mut self, canvas: (u32, u32), to: AlignTo) {
+        let Some([x, y, w, h]) = self.frame(canvas) else {
+            return;
+        };
+        let (cw, ch) = (canvas.0 as f32, canvas.1 as f32);
+        let tr = &mut self.transform;
+        match to {
+            AlignTo::Left => tr.x -= x / cw,
+            AlignTo::CenterX => tr.x += ((cw - w) / 2.0 - x) / cw,
+            AlignTo::Right => tr.x += (cw - w - x) / cw,
+            AlignTo::Top => tr.y -= y / ch,
+            AlignTo::CenterY => tr.y += ((ch - h) / 2.0 - y) / ch,
+            AlignTo::Bottom => tr.y += (ch - h - y) / ch,
+        }
     }
 
     /// Audio fades including any cross-fade with the neighbours.
@@ -1117,6 +1202,65 @@ mod tests {
         assert!(
             (Transform::default().fill_scale((1920, 1080), (1080, 1920)) - 3.160_494).abs() < 1e-3
         );
+    }
+
+    fn near(a: [f32; 4], b: [f32; 4]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.05)
+    }
+
+    #[test]
+    fn frame_resizes_freely_and_aligns() {
+        let canvas = (1000, 500);
+        for (flip, crop) in [(false, [0.0; 4]), (true, [0.2, 0.1, 0.0, 0.3])] {
+            let mut c = Clip::new(video("a.mp4", 10.0));
+            c.transform.flip_h = flip;
+            c.transform.crop = crop;
+            // Width only, then height only, with the other edges staying put.
+            c.set_frame(canvas, [100.0, 50.0, 300.0, 200.0]);
+            assert!(near(c.frame(canvas).unwrap(), [100.0, 50.0, 300.0, 200.0]));
+            c.set_frame(canvas, [100.0, 50.0, 450.0, 200.0]);
+            assert!(near(c.frame(canvas).unwrap(), [100.0, 50.0, 450.0, 200.0]));
+            // Same proportions: only the scale changes.
+            let stretch = c.transform.stretch;
+            c.set_frame(canvas, [100.0, 50.0, 225.0, 100.0]);
+            assert_eq!(c.transform.stretch, stretch);
+            assert!(near(c.frame(canvas).unwrap(), [100.0, 50.0, 225.0, 100.0]));
+
+            for (to, x, y) in [
+                (AlignTo::Left, 0.0, 50.0),
+                (AlignTo::Right, 775.0, 50.0),
+                (AlignTo::Top, 775.0, 0.0),
+                (AlignTo::Bottom, 775.0, 400.0),
+                (AlignTo::CenterX, 387.5, 400.0),
+                (AlignTo::CenterY, 387.5, 200.0),
+            ] {
+                c.align(canvas, to);
+                let f = c.frame(canvas).unwrap();
+                assert!(near(f, [x, y, 225.0, 100.0]), "{to:?}: {f:?}");
+            }
+            // Never collapses to nothing.
+            c.set_frame(canvas, [0.0, 0.0, -20.0, 100.0]);
+            assert!(c.frame(canvas).unwrap()[2] >= 7.9);
+        }
+    }
+
+    #[test]
+    fn text_frame_hugs_the_words() {
+        let canvas = (1920, 1080);
+        let mut c = Clip::new_text(canvas, TextStyle::default());
+        let [x, y, w, h] = c.frame(canvas).unwrap();
+        assert!(w > 100.0 && w < 1000.0 && h > 60.0 && h < 300.0, "{w}x{h}");
+        assert!((x + w / 2.0 - 960.0).abs() < 0.1 && (y + h / 2.0 - 540.0).abs() < 0.1);
+        c.align(canvas, AlignTo::Bottom);
+        assert!(near(c.frame(canvas).unwrap(), [x, 1080.0 - h, w, h]));
+        c.set_frame(canvas, [100.0, 200.0, 900.0, 150.0]);
+        assert!(near(c.frame(canvas).unwrap(), [100.0, 200.0, 900.0, 150.0]));
+    }
+
+    #[test]
+    fn transforms_saved_without_stretch_still_load() {
+        let t: Transform = serde_json::from_str(r#"{"x":0.1,"scale":2.0}"#).unwrap();
+        assert_eq!((t.x, t.scale, t.stretch), (0.1, 2.0, [1.0, 1.0]));
     }
 
     #[test]

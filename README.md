@@ -35,8 +35,11 @@ videos are never touched.
 - Unlimited undo and redo.
 
 **Clips and canvas**
-- Move, resize, flip and fade clips in the side panel, or drag them in the preview and scroll
-  over them to resize.
+- Move, resize, flip and fade clips in the side panel, or right in the preview: drag a clip to
+  move it, drag an edge to change just its width or height, drag a corner (or scroll) to resize
+  it in proportion. Hold Shift on a corner to resize freely.
+- Align a clip to the left, right, top, bottom or center with one click. Dragging snaps to the
+  same places.
 - Crop from a clip's right-click menu, with handles right on the preview.
 - Volume, fade in and fade out per clip, with waveforms on the timeline.
 - Speed from 0.25× to 4× per clip. The sound keeps its normal pitch.

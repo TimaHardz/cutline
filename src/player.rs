@@ -297,7 +297,7 @@ fn video_thread(
                     (place.full[2].round() as u32).clamp(2, 4096),
                     (place.full[3].round() as u32).clamp(2, 4096),
                 );
-                let img = texts.get(clip.id, style, size);
+                let img = texts.get(clip.id, style, size, canvas);
                 key.push((
                     clip.id,
                     crate::text::style_key(style, size) ^ look.key().rotate_left(7),
