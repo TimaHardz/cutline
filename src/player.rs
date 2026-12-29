@@ -8,14 +8,116 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::decode::{AudioReader, RgbaFrame, VideoReader};
 use crate::model::{Clip, Timeline};
 
-/// Largest preview canvas. Layers are scaled straight to their size on it.
-const PREVIEW_MAX: (u32, u32) = (1280, 720);
+/// Largest preview canvas at `Quality::Auto`.
+const AUTO_MAX: (u32, u32) = (1280, 720);
 /// How far ahead the audio thread mixes.
 const AUDIO_AHEAD_S: f64 = 0.2;
 const AUDIO_BLOCK: usize = 1024;
+
+/// How sharp the preview is. Exports are never affected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Quality {
+    /// Up to 720p, playing the light proxies of big recordings.
+    #[default]
+    Auto,
+    P360,
+    P720,
+    P1080,
+    /// The project's own resolution.
+    Full,
+}
+
+impl Quality {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::P360, Self::P720, Self::P1080, Self::Full];
+
+    /// Short side of the preview canvas, for the fixed steps.
+    fn short_side(self) -> Option<u32> {
+        match self {
+            Self::P360 => Some(360),
+            Self::P720 => Some(720),
+            Self::P1080 => Some(1080),
+            Self::Auto | Self::Full => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::P360 => "360p",
+            Self::P720 => "720p",
+            Self::P1080 => "1080p",
+            Self::Full => "Full",
+        }
+    }
+
+    /// What this comes down to on a canvas: a step as large as the canvas is
+    /// simply full quality.
+    pub fn on(self, canvas: (u32, u32)) -> Self {
+        match self.short_side() {
+            Some(s) if s >= canvas.0.min(canvas.1) => Self::Full,
+            _ => self,
+        }
+    }
+
+    /// Proxies are 540p, so anything sharper has to read the originals.
+    pub fn uses_proxies(self) -> bool {
+        matches!(self, Self::Auto | Self::P360)
+    }
+
+    fn file() -> Option<std::path::PathBuf> {
+        crate::project::autosave_path().map(|p| p.with_file_name("preview.json"))
+    }
+
+    /// The choice from last time.
+    pub fn load() -> Self {
+        Self::file()
+            .and_then(|f| std::fs::read(f).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(self) {
+        let (Some(path), Ok(json)) = (Self::file(), serde_json::to_vec(&self)) else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// How large to draw the preview.
+#[derive(Clone, Copy, PartialEq)]
+struct View {
+    quality: Quality,
+    /// Size of the preview on screen, in physical pixels.
+    screen: (u32, u32),
+}
+
+impl View {
+    /// Size of the preview canvas for a project canvas. It is never larger
+    /// than the preview on screen: those pixels would cost time and memory
+    /// without being visible.
+    fn size(&self, canvas: (u32, u32)) -> (u32, u32) {
+        let (w, h) = (canvas.0.max(1) as f32, canvas.1.max(1) as f32);
+        let quality = match self.quality {
+            Quality::Auto => (AUTO_MAX.0 as f32 / w).min(AUTO_MAX.1 as f32 / h),
+            q => q.short_side().map_or(1.0, |s| s as f32 / w.min(h)),
+        };
+        let screen = (self.screen.0 as f32 / w).min(self.screen.1 as f32 / h);
+        let s = quality.min(screen).min(1.0);
+        (
+            ((w * s).round() as u32).max(2),
+            ((h * s).round() as u32).max(2),
+        )
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ClockState {
@@ -104,6 +206,7 @@ pub struct Player {
     video_tx: Sender<Cmd>,
     audio_tx: Sender<Cmd>,
     scene: Arc<Scene>,
+    view: Arc<Mutex<View>>,
     pub frame: Arc<Mutex<Option<Frame>>>,
     /// Bumped on every seek/play/pause/edit so the audio thread re-syncs.
     generation: Arc<AtomicU64>,
@@ -114,17 +217,27 @@ impl Player {
         let clock = Clock::new();
         let frame = Arc::new(Mutex::new(None));
         let generation = Arc::new(AtomicU64::new(0));
+        let view = Arc::new(Mutex::new(View {
+            quality: Quality::Auto,
+            screen: AUTO_MAX,
+        }));
         let (video_tx, video_rx) = channel();
         let (audio_tx, audio_rx) = channel();
         {
-            let (clock, frame) = (clock.clone(), frame.clone());
+            let (clock, frame, view) = (clock.clone(), frame.clone(), view.clone());
             std::thread::Builder::new()
                 .name("preview-video".into())
                 .spawn(move || {
                     // A panic while decoding a bad frame shouldn't freeze the
                     // preview for the rest of the session: start over.
                     while std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        video_thread(&video_rx, clock.clone(), frame.clone(), repaint.clone())
+                        video_thread(
+                            &video_rx,
+                            clock.clone(),
+                            view.clone(),
+                            frame.clone(),
+                            repaint.clone(),
+                        )
                     }))
                     .is_err()
                     {
@@ -153,6 +266,7 @@ impl Player {
             video_tx,
             audio_tx,
             scene: Arc::new(Scene::default()),
+            view,
             frame,
             generation,
         }
@@ -170,6 +284,16 @@ impl Player {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let _ = self.video_tx.send(Cmd::Scene(self.scene.clone()));
         let _ = self.audio_tx.send(Cmd::Scene(self.scene.clone()));
+    }
+
+    /// Sets how sharp the preview is and how large it is on screen. Only the
+    /// picture is redrawn; the sound keeps playing undisturbed.
+    pub fn set_view(&self, quality: Quality, screen: (u32, u32)) {
+        let new = View { quality, screen };
+        let old = std::mem::replace(&mut *self.view.lock().unwrap(), new);
+        if old != new {
+            let _ = self.video_tx.send(Cmd::Wake);
+        }
     }
 
     /// While scrubbing, the preview shows the nearest frame it can decode
@@ -219,17 +343,6 @@ impl Player {
     }
 }
 
-/// Size of the preview canvas for a project canvas.
-pub fn preview_size(canvas: (u32, u32)) -> (u32, u32) {
-    let s = (PREVIEW_MAX.0 as f32 / canvas.0.max(1) as f32)
-        .min(PREVIEW_MAX.1 as f32 / canvas.1.max(1) as f32)
-        .min(1.0);
-    (
-        ((canvas.0 as f32 * s) as u32).max(2),
-        ((canvas.1 as f32 * s) as u32).max(2),
-    )
-}
-
 struct Layer {
     reader: VideoReader,
     /// The file actually being decoded (the original or its proxy).
@@ -241,13 +354,14 @@ struct Layer {
 fn video_thread(
     rx: &Receiver<Cmd>,
     clock: Clock,
+    view: Arc<Mutex<View>>,
     out: Arc<Mutex<Option<Frame>>>,
     repaint: egui::Context,
 ) {
     let mut scene = Arc::new(Scene::default());
     let mut layers: HashMap<u64, Layer> = HashMap::new();
     let mut texts = crate::text::Cache::default();
-    let mut shown_key: Option<Vec<(u64, u64)>> = None;
+    let mut shown_key = None;
 
     loop {
         let playing = clock.playing();
@@ -284,7 +398,7 @@ fn video_thread(
         let active: Vec<&Clip> = scene.timeline.video_layers_at(t);
         layers.retain(|id, _| active.iter().any(|c| c.id == *id));
 
-        let canvas = preview_size(scene.canvas);
+        let canvas = view.lock().unwrap().size(scene.canvas);
         let mut key = Vec::with_capacity(active.len());
         let mut ready = Vec::with_capacity(active.len());
         texts.retain(|id| active.iter().any(|c| c.id == id));
@@ -312,7 +426,7 @@ fn video_thread(
             let layer = match layers.entry(clip.id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    match VideoReader::open(path, PREVIEW_MAX, clip.media.is_image()) {
+                    match VideoReader::open(path, AUTO_MAX, clip.media.is_image()) {
                         Ok(reader) => e.insert(Layer {
                             reader,
                             opened: path.clone(),
@@ -367,6 +481,7 @@ fn video_thread(
             ready.push((clip.id, place, look, None));
         }
 
+        let key = (canvas, key);
         if shown_key.as_ref() != Some(&key) {
             let mut canvas_px = vec![0u8; canvas.0 as usize * canvas.1 as usize * 4];
             let [r, g, b] = scene.background;
@@ -489,6 +604,16 @@ pub fn blit(
     let plain = look.color.is_neutral();
     let gains = look.color.temperature_gains();
     let (iw, ih) = (img.width as i64, img.height as i64);
+    // Layers are normally decoded at exactly their size on the canvas. Then
+    // opaque rows can be copied whole, which is most of the work at 1440p.
+    let first = ((x0 as f32 + 0.5 - fx) * sx) as i64;
+    let last = ((x1 as f32 - 0.5 - fx) * sx) as i64;
+    let copy_rows = plain
+        && alpha >= 256
+        && !tr.flip_h
+        && first >= 0
+        && last < iw
+        && last - first == x1 - 1 - x0;
     for y in y0..y1 {
         let mut iy = ((y as f32 + 0.5 - fy) * sy) as i64;
         if tr.flip_v {
@@ -497,6 +622,13 @@ pub fn blit(
         let iy = iy.clamp(0, ih - 1) as usize;
         let src_row = &img.pixels[iy * img.width * 4..(iy + 1) * img.width * 4];
         let dst_row = &mut canvas[(y * cw) as usize * 4..((y + 1) * cw) as usize * 4];
+        if copy_rows {
+            let src = &src_row[first as usize * 4..(last as usize + 1) * 4];
+            if src.chunks_exact(4).fold(255, |a, px| a & px[3]) == 255 {
+                dst_row[x0 as usize * 4..x1 as usize * 4].copy_from_slice(src);
+                continue;
+            }
+        }
         for x in x0..x1 {
             let mut ix = ((x as f32 + 0.5 - fx) * sx) as i64;
             if tr.flip_h {
@@ -877,6 +1009,37 @@ mod tests {
         );
     }
 
+    /// Rows copied whole must look the same as rows blended pixel by pixel.
+    #[test]
+    fn copied_rows_match_blended_rows() {
+        let mut img = solid(6, 4, [0, 0, 0]);
+        for (i, px) in img.pixels.chunks_exact_mut(4).enumerate() {
+            px[0] = i as u8 * 10;
+        }
+        img.pixels[6 * 4 + 3] = 0; // one see-through pixel at the start of row 1
+        let place = Placement {
+            full: [1.0, 1.0, 6.0, 4.0],
+            visible: [2.0, 1.0, 4.0, 4.0],
+        };
+        let mut canvas = [7u8, 7, 7, 255].repeat(8 * 6);
+        let tr = Transform::default();
+        blit(&mut canvas, (8, 6), &img, &place, &tr, &Look::default());
+        assert_eq!(px(&canvas, 8, 1, 1), [7, 7, 7], "cropped off");
+        assert_eq!(px(&canvas, 8, 2, 1), [10, 0, 0]);
+        assert_eq!(px(&canvas, 8, 5, 1), [40, 0, 0]);
+        assert_eq!(px(&canvas, 8, 6, 1), [7, 7, 7], "cropped off");
+        assert_eq!(px(&canvas, 8, 3, 4), [200, 0, 0]);
+        // Uncropped, row 1 has a hole and still blends.
+        let full = Placement {
+            visible: place.full,
+            ..place
+        };
+        blit(&mut canvas, (8, 6), &img, &full, &tr, &Look::default());
+        assert_eq!(px(&canvas, 8, 1, 2)[0], 7, "see-through");
+        assert_eq!(px(&canvas, 8, 2, 2), [70, 0, 0]);
+        assert_eq!(px(&canvas, 8, 1, 3), [120, 0, 0]);
+    }
+
     #[test]
     fn offscreen_layers_are_clipped() {
         let mut canvas = vec![0u8; 8 * 8 * 4];
@@ -899,9 +1062,86 @@ mod tests {
 
     #[test]
     fn preview_keeps_aspect() {
-        assert_eq!(preview_size((2560, 1440)), (1280, 720));
-        assert_eq!(preview_size((1080, 1920)), (405, 720));
-        assert_eq!(preview_size((640, 360)), (640, 360));
+        let size = |quality, canvas| {
+            let screen = (4000, 4000);
+            View { quality, screen }.size(canvas)
+        };
+        assert_eq!(size(Quality::Auto, (2560, 1440)), (1280, 720));
+        assert_eq!(size(Quality::Auto, (1080, 1920)), (405, 720));
+        assert_eq!(size(Quality::Auto, (640, 360)), (640, 360));
+        assert_eq!(size(Quality::P360, (2560, 1440)), (640, 360));
+        assert_eq!(size(Quality::P720, (1080, 1920)), (720, 1280));
+        assert_eq!(size(Quality::P1080, (2560, 1440)), (1920, 1080));
+        assert_eq!(size(Quality::P1080, (640, 360)), (640, 360));
+        assert_eq!(size(Quality::Full, (2560, 1440)), (2560, 1440));
+    }
+
+    /// Time per preview frame at each quality: set CUTLINE_BENCH to a video
+    /// and run with `cargo test --release bench_quality -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_quality() {
+        let Ok(path) = std::env::var("CUTLINE_BENCH") else {
+            return;
+        };
+        ffmpeg_next::init().unwrap();
+        let source = {
+            let v = crate::probe::probe(std::path::Path::new(&path)).unwrap();
+            let v = v.video.as_ref().unwrap();
+            (v.width, v.height)
+        };
+        for quality in Quality::ALL {
+            let screen = (4000, 4000);
+            let canvas = View { quality, screen }.size(source);
+            let mut r = VideoReader::open(std::path::Path::new(&path), AUTO_MAX, false).unwrap();
+            let tr = Transform::default();
+            let place = tr.placement(source, canvas);
+            let mut px = vec![0u8; canvas.0 as usize * canvas.1 as usize * 4];
+            let mut ms = [0.0; 4];
+            let n = 240;
+            for i in 0..n {
+                let mut at = Instant::now();
+                let mut lap = |k: usize| {
+                    ms[k] += at.elapsed().as_secs_f64() * 1000.0 / n as f64;
+                    at = Instant::now();
+                };
+                assert!(r.goto(i as f64 / r.fps));
+                lap(0);
+                let img = r.rgba_sized(canvas.0, canvas.1).unwrap();
+                lap(1);
+                blit(&mut px, canvas, &img, &place, &tr, &Look::default());
+                lap(2);
+                let size = [canvas.0 as usize, canvas.1 as usize];
+                std::hint::black_box(egui::ColorImage::from_rgba_premultiplied(size, &px));
+                lap(3);
+            }
+            eprintln!(
+                "{:>5} {canvas:?}: decode {:.1} + scale {:.1} + blend {:.1} ms, upload copy {:.1} ms",
+                quality.label(),
+                ms[0],
+                ms[1],
+                ms[2],
+                ms[3]
+            );
+        }
+    }
+
+    #[test]
+    fn preview_is_never_larger_than_on_screen() {
+        let size = |quality| {
+            let screen = (1000, 563);
+            View { quality, screen }.size((2560, 1440))
+        };
+        assert_eq!(size(Quality::Full), (1000, 563));
+        assert_eq!(size(Quality::P720), (1000, 563));
+        assert_eq!(size(Quality::P360), (640, 360));
+    }
+
+    #[test]
+    fn steps_above_the_canvas_mean_full() {
+        assert_eq!(Quality::P1080.on((1920, 1080)), Quality::Full);
+        assert_eq!(Quality::P720.on((1920, 1080)), Quality::P720);
+        assert_eq!(Quality::Auto.on((640, 360)), Quality::Auto);
     }
 
     /// Mixing a real file: the clip's audio lands at its timeline position.

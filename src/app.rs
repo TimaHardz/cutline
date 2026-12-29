@@ -43,6 +43,9 @@ pub struct CutlineApp {
     pub(crate) update: UpdateState,
     pub(crate) thumbs: crate::thumbs::Thumbnails,
     pub(crate) proxies: crate::proxy::Proxies,
+    pub(crate) quality: crate::player::Quality,
+    /// Size of the preview on screen, in physical pixels.
+    pub(crate) preview_px: (u32, u32),
     /// Media bin selection (paths, in click order).
     pub(crate) bin_selected: Vec<PathBuf>,
     /// Rubber-band selection in the media bin: start point and what was selected before.
@@ -124,6 +127,8 @@ impl CutlineApp {
             player: Player::new(cc.egui_ctx.clone()),
             thumbs: crate::thumbs::Thumbnails::new(cc.egui_ctx.clone()),
             proxies: crate::proxy::Proxies::new(cc.egui_ctx.clone()),
+            quality: crate::player::Quality::load(),
+            preview_px: (1280, 720),
             bin_selected: Vec::new(),
             bin_marquee: None,
             crop_mode: None,
@@ -464,7 +469,11 @@ impl CutlineApp {
         }
         Scene {
             timeline,
-            proxies: self.proxies.active(),
+            proxies: if self.quality.uses_proxies() {
+                self.proxies.active()
+            } else {
+                Default::default()
+            },
             canvas: self.canvas.map_or((1920, 1080), |c| c.size()),
             background: self.background,
         }
@@ -958,8 +967,10 @@ impl CutlineApp {
     }
 
     pub(crate) fn upload_preview_frame(&mut self, ctx: &egui::Context) {
-        if let Some(frame) = self.player.frame.lock().unwrap().take() {
-            let image = egui::ColorImage::from_rgba_unmultiplied(
+        let frame = self.player.frame.lock().unwrap().take();
+        if let Some(frame) = frame {
+            // The canvas is always opaque, so there is no alpha to multiply.
+            let image = egui::ColorImage::from_rgba_premultiplied(
                 [frame.image.width, frame.image.height],
                 &frame.image.pixels,
             );

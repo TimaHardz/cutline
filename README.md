@@ -25,6 +25,8 @@ videos are never touched.
   Long, high-bitrate recordings (like 2-hour OBS 1440p60 files) open quickly.
 - Big recordings get a light 540p proxy in the background, so the preview plays smoothly.
   Export always uses the originals. Turn proxies off or clear them in the Project panel.
+- Pick the preview quality next to the player controls, from 360p up to full resolution.
+  Auto is the smoothest. Exports aren't affected.
 - Timeline with a main track, overlay video tracks (picture-in-picture) and audio tracks.
   Drag files from the media bin onto any track.
 - Split, trim by dragging clip edges, move clips between tracks, detach audio, delete.
