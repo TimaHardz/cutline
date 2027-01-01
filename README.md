@@ -48,7 +48,7 @@ videos are never touched.
   same places.
 - Crop from a clip's right-click menu, with handles right on the preview.
 - Volume, fade in and fade out per clip, with waveforms on the timeline.
-- Speed from 0.25× to 4× per clip. The sound keeps its normal pitch.
+- Speed from 0.25× to 100× per clip. The sound keeps its normal pitch, and is silent above 16×.
 - Text: click the Text tile to add a title at the playhead. Pick any font installed on your
   PC, its size, colour and outline, and drag it around in the preview.
 - Transitions: fade the picture in and out, and cross-fade between clips on the main track.

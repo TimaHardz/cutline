@@ -255,7 +255,15 @@ fn one_f64() -> f64 {
     1.0
 }
 
-pub const SPEED_RANGE: std::ops::RangeInclusive<f64> = 0.25..=4.0;
+pub const SPEED_RANGE: std::ops::RangeInclusive<f64> = 0.25..=100.0;
+
+/// Above this speed a clip is silent: the sound would be an unrecognisable
+/// chirp, and decoding it that fast would hold up playback and exports.
+pub const MAX_SOUND_SPEED: f64 = 16.0;
+
+/// Speeding a clip up never makes it shorter than this (one frame at 30 fps),
+/// so it can't vanish from the timeline or the export.
+const MIN_SPED_UP_S: f64 = 1.0 / 30.0;
 
 fn one() -> f32 {
     1.0
@@ -420,6 +428,14 @@ impl Clip {
         } else {
             self.media.duration_s
         }
+    }
+
+    /// The fastest this clip can go: short clips stop at one frame long. One
+    /// that was trimmed shorter than that keeps the speed it has.
+    pub fn max_speed(&self) -> f64 {
+        (self.src_duration() / MIN_SPED_UP_S)
+            .clamp(1.0, *SPEED_RANGE.end())
+            .max(self.speed)
     }
 
     pub fn has_audio(&self) -> bool {
@@ -739,7 +755,9 @@ impl Timeline {
             .iter()
             .filter(|t| !t.muted)
             .flat_map(|t| &t.clips);
-        video.chain(audio).filter(|c| c.has_audio())
+        video
+            .chain(audio)
+            .filter(|c| c.has_audio() && c.speed <= MAX_SOUND_SPEED)
     }
 
     /// Adds media at the end of the main track (or the first audio track for sound files).
@@ -944,7 +962,9 @@ impl Timeline {
         // Stills have no beginning to run out of, so they can grow leftwards too.
         let still = c.media.is_image();
         let first = if still { f64::MIN } else { 0.0 };
-        let mut src_in = new_src_in.clamp(first, c.src_out - min_len * c.speed);
+        let mut src_in = new_src_in
+            .min(c.src_out - min_len * c.speed)
+            .max(first.min(c.src_in));
         if !main {
             // Don't grow into the previous clip (or before 0).
             let earliest = c.src_in - (c.start - prev_end) * c.speed;
@@ -970,7 +990,9 @@ impl Timeline {
                 .map_or(f64::MAX, |n| n.start)
         };
         let Some(c) = self.get_mut(r) else { return };
-        let out = new_src_out.clamp(c.src_in + min_len * c.speed, c.max_src_out());
+        let out = new_src_out
+            .max(c.src_in + min_len * c.speed)
+            .min(c.max_src_out().max(c.src_out));
         c.src_out = out.min(c.src_in + (next_start - c.start) * c.speed);
         self.normalize();
     }
@@ -1085,7 +1107,6 @@ impl Timeline {
     /// Changes a clip's speed. Off the main track, a clip that would now run
     /// into the next one is cut short at that clip.
     pub fn set_speed(&mut self, r: ClipRef, speed: f64) {
-        let speed = speed.clamp(*SPEED_RANGE.start(), *SPEED_RANGE.end());
         let main = Self::is_main(r.kind, r.track);
         let next_start = if main {
             f64::MAX
@@ -1096,6 +1117,7 @@ impl Timeline {
                 .map_or(f64::MAX, |n| n.start)
         };
         let Some(c) = self.get_mut(r) else { return };
+        let speed = speed.clamp(*SPEED_RANGE.start(), c.max_speed());
         c.speed = speed;
         if c.end() > next_start {
             c.src_out = c.src_in + (next_start - c.start) * speed;
@@ -1661,13 +1683,38 @@ mod tests {
         assert!((t.video[0].clips[1].start - 5.0).abs() < 1e-9);
         // Source position follows the speed.
         assert!((t.video[0].clips[0].src_at(1.0) - 2.0).abs() < 1e-9);
-        t.set_speed(main_ref(1), 10.0);
-        assert_eq!(t.video[0].clips[1].speed, 4.0);
+        t.set_speed(main_ref(1), 500.0);
+        assert_eq!(t.video[0].clips[1].speed, 100.0);
         // Splitting keeps the speed on both halves.
         assert!(t.split(main_ref(0), 2.5, 0.1));
         assert_eq!(t.video[0].clips[0].speed, 2.0);
         assert_eq!(t.video[0].clips[1].speed, 2.0);
         assert!((t.video[0].clips[1].src_in - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn very_fast_clips_stay_usable() {
+        let mut t = Timeline::default();
+        t.append(video("a.mp4", 1.0));
+        t.append(video("b.mp4", 60.0));
+        // A short clip stops at one frame long instead of vanishing.
+        t.set_speed(main_ref(0), 100.0);
+        assert!((t.video[0].clips[0].speed - 30.0).abs() < 1e-6);
+        // Trimming a clip shorter than the minimum length must not panic.
+        t.trim_start(main_ref(0), 0.5, 0.1);
+        t.trim_end(main_ref(0), 0.5, 0.1);
+        let c = &t.video[0].clips[0];
+        assert!(c.src_in >= 0.0 && c.src_out <= 1.0 && c.duration() > 0.0);
+        // Trimmed below one frame: selecting it must not change its speed.
+        let fast = &mut t.video[0].clips[0];
+        fast.src_out = fast.src_in + 0.1;
+        assert!(fast.max_speed() >= fast.speed);
+        // Sound plays up to the limit, then goes silent.
+        t.set_speed(main_ref(1), MAX_SOUND_SPEED);
+        assert!(t.audible_clips().any(|c| c.id == t.video[0].clips[1].id));
+        t.set_speed(main_ref(1), 20.0);
+        assert!(!t.audible_clips().any(|c| c.id == t.video[0].clips[1].id));
+        assert!((t.video[0].clips[1].duration() - 3.0).abs() < 1e-9);
     }
 
     #[test]
