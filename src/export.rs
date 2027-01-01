@@ -499,6 +499,10 @@ fn build_args(
         let mut f = format!("[{i}:v:0]");
         if !clip.media.is_image() && (clip.speed - 1.0).abs() > 1e-6 {
             f += &format!("setpts=(PTS-STARTPTS)/{:.6},", clip.speed);
+            if clip.speed > 1.0 {
+                // Drop the frames that won't be seen before scaling them.
+                f += &format!("fps={fps},");
+            }
         }
         if tr.flip_h {
             f += "hflip,";
@@ -1268,6 +1272,70 @@ mod tests {
             "speed duration {}",
             info.duration_s
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// 64× (silent) and 16× (with sound) exports come out at the right length.
+    #[test]
+    fn exports_very_fast_clips() {
+        let _running = EXPORTS.read().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("cutline-fast-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=s=320x180:r=30:d=64")
+            .args(["-f", "lavfi", "-i", "sine=440:d=64"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"])
+            .arg(&src)
+            .status();
+        if !made.map(|s| s.success()).unwrap_or(false) {
+            eprintln!("ffmpeg with libx264 not available, skipping");
+            return;
+        }
+        ffmpeg_next::init().unwrap();
+        let media = std::sync::Arc::new(probe::probe(&src).unwrap());
+        let settings = Settings {
+            format: Format::Mp4,
+            height: 180,
+            fps: 30.0,
+            encoder: Encoder::X264,
+            speed: Speed::Fast,
+            size: SizeMode::Bitrate { video_kbps: 800 },
+            two_pass: false,
+            audio_kbps: 128,
+        };
+        for speed in [64.0, 16.0] {
+            if speed <= crate::model::MAX_SOUND_SPEED && !modern_ffmpeg() {
+                eprintln!("FFmpeg older than 7, skipping {speed}x with sound");
+                continue;
+            }
+            let mut timeline = Timeline::default();
+            timeline.append(media.clone());
+            let id = timeline.video[0].clips[0].id;
+            let r = timeline.find(id).unwrap();
+            timeline.set_speed(r, speed);
+            let want = timeline.duration();
+            let job = Job {
+                timeline,
+                canvas: (320, 180),
+                background: [0, 0, 0],
+            };
+            let out = dir.join(format!("{speed}.mp4"));
+            let (tx, _rx) = std::sync::mpsc::channel();
+            run(
+                &job,
+                &settings,
+                &out,
+                &tx,
+                &egui::Context::default(),
+                &AtomicBool::new(false),
+                &Mutex::new(None),
+            )
+            .unwrap();
+            let got = probe::probe(&out).unwrap().duration_s;
+            assert!((got - want).abs() < 0.1, "{speed}x: {got} s, want {want} s");
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 

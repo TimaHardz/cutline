@@ -1730,7 +1730,10 @@ impl CutlineApp {
                 let mut speed = clip.speed;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                    for s in [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0] {
+                    for s in [
+                        0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 8.0, 16.0, 32.0, 64.0,
+                        100.0,
+                    ] {
                         let on = (speed - s).abs() < 1e-6;
                         if ui
                             .selectable_label(on, format!("{}×", crate::timeline::fmt_speed(s)))
@@ -1745,16 +1748,24 @@ impl CutlineApp {
                     field_label(ui, "Custom");
                     ui.add(
                         egui::DragValue::new(&mut speed)
-                            .range(crate::model::SPEED_RANGE)
-                            .speed(0.01)
+                            .range(*crate::model::SPEED_RANGE.start()..=clip.max_speed())
+                            // Finer steps when slow, bigger ones when fast.
+                            .speed((clip.speed * 0.01).max(0.01))
                             .max_decimals(2)
                             .suffix("×"),
                     );
                 });
                 ui.label(
-                    RichText::new("Sound keeps its normal pitch.")
-                        .size(11.0)
-                        .weak(),
+                    RichText::new(if clip.speed > crate::model::MAX_SOUND_SPEED {
+                        format!(
+                            "No sound above {}×.",
+                            crate::timeline::fmt_speed(crate::model::MAX_SOUND_SPEED)
+                        )
+                    } else {
+                        "Sound keeps its normal pitch.".to_owned()
+                    })
+                    .size(11.0)
+                    .weak(),
                 );
                 if (speed - clip.speed).abs() > 1e-9 {
                     new_speed = Some(speed);

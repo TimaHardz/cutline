@@ -213,6 +213,55 @@ impl VideoReader {
         }
     }
 
+    /// Like `goto_fast`, but for playing a sped-up clip: each step is far ahead
+    /// of the last, and the picture must never jump back. It seeks only when
+    /// that skips frames, i.e. when a keyframe lies between here and `src_t`.
+    pub fn goto_ahead(&mut self, src_t: f64, budget: std::time::Duration) -> bool {
+        let Some(t) = self.current_time() else {
+            return self.goto_fast(src_t, budget);
+        };
+        if self.still || src_t < t {
+            return self.goto_fast(src_t, budget);
+        }
+        let half = 0.5 / self.fps;
+        if src_t < t + half {
+            return true;
+        }
+        // Files without an index, or with one that ends too early to say: a
+        // long jump seeks anyway.
+        let skips = self.keyframe_before(src_t).is_some_and(|k| k > t + half);
+        if skips || src_t > t + 30.0 {
+            self.seek(src_t);
+        }
+        let started = std::time::Instant::now();
+        loop {
+            match self.decode_next() {
+                Some(now) if now + half >= src_t => return true,
+                Some(now) if now >= t && started.elapsed() >= budget => return true,
+                Some(_) => continue,
+                None => return self.last.is_some(),
+            }
+        }
+    }
+
+    /// Source time of the last indexed keyframe at or before `src_t`.
+    fn keyframe_before(&self, src_t: f64) -> Option<f64> {
+        let stream = self.input.stream(self.index)?;
+        let ts = ((src_t + self.start) / self.tb) as i64;
+        // SAFETY: the stream belongs to `input`, which outlives these calls;
+        // the entry is null-checked and read before anything can change it.
+        unsafe {
+            let st = stream.as_ptr() as *mut ffmpeg::ffi::AVStream;
+            let i =
+                ffmpeg::ffi::av_index_search_timestamp(st, ts, ffmpeg::ffi::AVSEEK_FLAG_BACKWARD);
+            if i < 0 {
+                return None;
+            }
+            let entry = ffmpeg::ffi::avformat_index_get_entry(st, i);
+            (!entry.is_null()).then(|| (*entry).timestamp as f64 * self.tb - self.start)
+        }
+    }
+
     /// A quick frame near `src_t` (the first one after the nearest keyframe),
     /// good enough for thumbnails and much cheaper than an exact seek.
     pub fn snapshot(&mut self, src_t: f64) -> Option<RgbaFrame> {
@@ -406,6 +455,45 @@ mod tests {
         a.seek(2.0);
         let (t0, s) = a.next_chunk().unwrap();
         assert!(t0 <= 2.0 + 0.05 && !s.is_empty(), "audio t0 {t0}");
+    }
+
+    /// Plays a file at high speeds in real time, like the preview does, and
+    /// reports how often the picture changes and how far it lags. Set
+    /// CUTLINE_BENCH and run `cargo test --release bench_fast -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_fast_playback() {
+        let Ok(path) = std::env::var("CUTLINE_BENCH") else {
+            return;
+        };
+        ffmpeg::init().unwrap();
+        for speed in [8.0, 16.0, 32.0, 100.0] {
+            let mut r = VideoReader::open(Path::new(&path), (1280, 720), false).unwrap();
+            let (mut shown, mut worst, mut last) = (0, 0.0f64, -1.0);
+            let start = std::time::Instant::now();
+            loop {
+                let el = start.elapsed().as_secs_f64();
+                if el >= 3.0 {
+                    break;
+                }
+                let want = el * speed;
+                assert!(r.goto_ahead(want, std::time::Duration::from_millis(40)));
+                let got = r.current_time().unwrap();
+                assert!(got >= last, "went back from {last} to {got}");
+                if got > last {
+                    r.rgba().unwrap();
+                    shown += 1;
+                    last = got;
+                }
+                worst = worst.max((want - got) / speed);
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            eprintln!(
+                "{speed}x: {:.0} pictures/s, at most {:.2} s behind",
+                shown as f64 / 3.0,
+                worst
+            );
+        }
     }
 
     /// Timings for the steps that make a long recording feel slow. Set

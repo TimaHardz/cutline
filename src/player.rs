@@ -440,6 +440,10 @@ fn video_thread(
                 layer
                     .reader
                     .goto_fast(clip.src_at(t), Duration::from_millis(40))
+            } else if playing && clip.speed > 4.0 {
+                layer
+                    .reader
+                    .goto_ahead(clip.src_at(t), Duration::from_millis(40))
             } else {
                 layer.reader.goto(clip.src_at(t))
             };
@@ -1145,6 +1149,30 @@ mod tests {
     }
 
     /// Mixing a real file: the clip's audio lands at its timeline position.
+    /// Mixing at the top speed with sound must be far faster than real time.
+    /// Set CUTLINE_BENCH and run with `-- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_fast_sound() {
+        let Ok(path) = std::env::var("CUTLINE_BENCH") else {
+            return;
+        };
+        ffmpeg_next::init().unwrap();
+        let mut t = Timeline::default();
+        t.append(Arc::new(
+            crate::probe::probe(std::path::Path::new(&path)).unwrap(),
+        ));
+        let r = t.find(t.video[0].clips[0].id).unwrap();
+        t.set_speed(r, crate::model::MAX_SOUND_SPEED);
+        let (mut sources, mut at) = (HashMap::new(), 0.0);
+        let start = Instant::now();
+        while at < 10.0 {
+            mix_block(&t, at, 48000, &mut sources);
+            at += AUDIO_BLOCK as f64 / 48000.0;
+        }
+        eprintln!("{:.0}x real time", at / start.elapsed().as_secs_f64());
+    }
+
     #[test]
     fn mixes_clip_audio_at_its_start() {
         let dir = std::env::temp_dir().join(format!("cutline-mix-{}", std::process::id()));
